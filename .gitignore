@@ -1,0 +1,24 @@
+# Virtual environments
+.sme_agent_frmwk_venv/
+.venv/
+
+# Secrets: LLM API keys for real-model runs (never committed)
+.env
+.env.*
+
+# Python build and tool caches
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# PyCharm: keep shared project settings, ignore per-user state
+.idea/workspace.xml
+.idea/shelf/
+.idea/usage.statistics.xml

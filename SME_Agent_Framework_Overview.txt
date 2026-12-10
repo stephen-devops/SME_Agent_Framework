@@ -1,0 +1,116 @@
+SME AGENT FRAMEWORK - OVERVIEW
+Source: SME Agent Framework Design Document v3.1 (4 December 2026)
+======================================================================
+
+FRAMEWORK OVERVIEW
+----------------------------------------------------------------------
+
+Purpose and setting
+The document describes a reusable framework for building safe, auditable
+LLM agents for small businesses. It is TUS background IP, and each
+Enterprise Ireland Innovation Voucher project (EUR 10-20k) starts from
+it. Each voucher delivers a working pilot for one narrow task, deployed
+in the client's own cloud account so it can be handed over cleanly. It
+is not meant to produce a production system.
+
+Core principles
+The LLM only proposes actions. The agent's own code decides whether to
+carry them out. Every action passes through one gate, with no other
+route to a tool. Rules live in code and configuration, not in prompts.
+Every decision is written to a tamper-evident audit log. Tools are
+narrow and safe to repeat. Each client gets its own deployment. Controls
+scale with the risk involved, but a baseline set is always mandatory.
+
+Architecture: one service per client, with these components
+  - Event intake: receives webhooks, mail notifications, schedules and
+    approval clicks. It checks each event is genuine, normalises it,
+    drops duplicates and handles one matter at a time.
+
+  - Agent runner: calls the LLM and stops the run at running limits
+    (max_llm_calls, max_tool_calls, max_llm_spend_eur). It supports two
+    styles: a fixed workflow, where code decides the order and the LLM
+    is called only for judgement, and an agent loop, where the LLM
+    proposes the next step.
+
+  - Gate: small rule functions that each return allow, ask or deny. The
+    strictest verdict wins. High-risk actions that no rule covers are
+    denied by default. Business facts come from a read-only facts
+    provider, never from the LLM's account of them. An allow, or an
+    approved ask, produces a permit tied to one exact action and its
+    exact arguments.
+
+  - Executor: the only component that holds credentials. It acts only
+    with a valid permit, re-checks facts that may have gone stale, and
+    never acts twice for a repeated call. If a multi-step task fails, it
+    undoes the completed steps in reverse order.
+
+  - Tools and connectors: each tool is named like connector.action and
+    declares a risk class (read, write_internal, external_message, money
+    or delete), an undo action, an idempotency rule and a fake for
+    testing.
+
+  - Approval channel: approve, edit or decline links with signed
+    single-use tokens, plus a deputy if the owner doesn't answer. When
+    nobody answers, the agent stops at a "safe resting state" and never
+    sends, pays or deletes by default.
+
+  - Audit log: an append-only, hash-chained Postgres table with a daily
+    external anchor, and a plain-language activity view for the owner.
+
+  - State and checkpoints: a durable store saved after every step, so a
+    run can pause for hours and resume.
+
+  - Configuration: three YAML files. The agent file is changed by the
+    developer, the policy file is approved by the owner, and the client
+    file holds approvers, working hours and unattended behaviour.
+
+Beyond the core
+  - Part 2, document module: intake -> extraction -> validation and
+    review -> publication, plus a query API with page citations. An
+    approved document can trigger an agent.
+
+  - Part 3, test harness: scenarios run against fake connectors. Exact
+    checks come first, and an LLM judge is used only for text quality.
+    Owner corrections become new tests. Results feed a cross-client
+    evaluation corpus.
+
+  - Governance: each agent has an Agent Card, a declaration of its scope
+    generated from configuration. It also has an Agent Assessment, an
+    evidence record that must pass before any live action is enabled.
+
+Delivery method
+Discovery -> risk checklist -> agreed Agent Card -> pilot build ->
+evaluation -> handover pack. There is a no-code route (n8n or Zapier)
+and a code route.
+
+Out of scope
+Voice agents, analytics and forecasting, equipment control, and
+multi-agent "teams".
+
+Roadmap (Section 6.6)
+Proof of concept (3-5 days) -> minimum viable framework (10-15) ->
+credit control app (10-15) -> invoice processing app (15-20) -> extract
+and consolidate (5-10) -> voucher rollout. That totals about 43-65
+developer days before rollout.
+
+
+PHASE 1 (SECTION 6.6.2): WHAT THE PROOF OF CONCEPT MUST SHOW
+----------------------------------------------------------------------
+
+Phase 1 is a small repository with typed contracts, SMEGate,
+GovernedToolExecutor, SMEGovernanceCapability, a Pydantic AI runner,
+fake connectors (invoice lookup, reminder, and a prohibited payment) and
+pytest tests. The gate and executor stay independent of Pydantic AI.
+Control tests use scripted model responses; behavioural tests use a real
+model.
+
+The tests have to show:
+  - allow, deny and ask all work;
+  - deferred approval re-checks the action before it runs;
+  - altered arguments and direct calls to the executor are rejected;
+  - a run is rejected if the governance hook is missing;
+  - approval expiry and disabling the agent work;
+  - both workflow styles go through the same gate;
+  - the runner can be driven without DBOS;
+  - a DBOS/Postgres experiment pauses, resumes and recovers from a crash
+    without repeating confirmed effects.

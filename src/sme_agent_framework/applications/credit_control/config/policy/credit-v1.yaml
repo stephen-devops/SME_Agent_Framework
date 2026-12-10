@@ -1,0 +1,9 @@
+# Policy file (Reconciliation note Section 3). The owner approves each version.
+policy_version: credit-v1
+approved_by: finance_manager
+approved_on: 2026-12-04            # placeholder for the Phase 1 example
+rules:                             # checked by the gate; strictest verdict wins
+  - {type: external_message, applies_to: [external_message], ask_if: first_contact}
+  - {type: transaction_value, applies_to: [money], ask_over_eur: 300, deny_over_eur: 5000}
+  - {type: working_hours, applies_to: [external_message, money], outside: ask}
+  - {type: rate_limit, applies_to: [external_message], max_per_thread: 3, over: deny}

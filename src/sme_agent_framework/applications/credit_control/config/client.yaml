@@ -1,0 +1,12 @@
+# Client file (Reconciliation note Section 3). Shared by all of a client's agents.
+# Holds no credentials; approver addresses are the only contact details allowed here.
+client: demo-client
+roles:
+  finance_manager: {approver: owner@client.ie, deputy: office@client.ie}
+working_hours: "mon-fri 08:00-18:00"
+timezone: Europe/Dublin
+unattended:
+  wait_per_approver: 4h
+  resting_state: drafts_only       # nothing leaves the business without an answer
+  on_no_answer: hand_to_person
+  limit_extension: none

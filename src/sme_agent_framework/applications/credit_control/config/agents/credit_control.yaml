@@ -1,0 +1,18 @@
+# Agent file (Reconciliation note Section 3). The developer may change this file.
+agent: credit_control
+version: "1.0"
+owner: finance_manager             # a role, resolved in the client file
+enabled: false
+purpose: Investigate overdue invoices and issue appropriate reminders
+style: agent_loop                  # or fixed_workflow
+model: {provider: anthropic, name: <pinned-model-id>, fallback: null}   # open question: model and region
+instructions: prompts/credit_control.md
+tools: [xero.find_invoice, xero.list_payments, gmail.reply, gmail.send_reminder]
+triggers:
+  - {source: gmail, filter: "to:accounts@"}
+  - {schedule: "mon 09:00"}
+limits:                            # checked by the runner
+  max_llm_calls: 25
+  max_tool_calls: 20
+  max_llm_spend_eur: 0.50          # total per run; an estimate from token usage
+policy: credit-v1                  # the policy file this agent runs under

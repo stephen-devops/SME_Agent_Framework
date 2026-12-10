@@ -1,0 +1,66 @@
+[project]
+name = "sme-agent-framework"
+version = "0.1.0"
+description = "SME Agent Framework - Phase 1 technical proof of concept (Design v3.1 Section 6.6.2)"
+readme = "README.md"
+# Pinned interpreter line (T1). The exact patch version is in .python-version.
+requires-python = ">=3.12,<3.13"
+# Exact pins for direct dependencies (Design v3.1 Sections 2.12, 6.4); uv.lock pins the rest.
+# Versions and licences are recorded in docs/ADOPTION.md.
+dependencies = [
+    # Agent runtime: Pydantic AI (slim core) with the providers and the DBOS durable-exec adapter.
+    #   anthropic / openai : real-model behavioural runs (provider set in the agent file)
+    #   dbos               : pydantic_ai.durable_exec.dbos (checkpoint / resume / crash-recovery experiment)
+    # TestModel and FunctionModel (deterministic responses for control tests) ship in the core.
+    "pydantic-ai-slim[anthropic,openai,dbos]==2.79.0",
+    # Durable execution engine (also pulled in by the extra above; pinned explicitly).
+    "dbos==3.7.0",
+    # Postgres driver with bundled libpq, so no system libpq is needed.
+    "psycopg[binary]==3.3.10",
+    # Typed contracts and YAML configuration (agent / policy / client files, Design v3.1 Section 2.10).
+    "pydantic==2.14.4",
+    "pyyaml==6.0.4",
+    # Loads LLM API keys for real-model runs from a local .env (never committed).
+    "python-dotenv==1.2.4",
+]
+
+[dependency-groups]
+dev = [
+    # Async tests use the anyio pytest plugin (installed with Pydantic AI), so pytest-asyncio is not needed.
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+    # Fixed / movable clock: approval expiry, working-hours rules (Design v3.1 Section 5.4).
+    "time-machine==3.6.0",
+    # Throwaway Postgres for the audit and DBOS recovery tests (needs Docker).
+    "testcontainers[postgres]==4.15.0",
+    # Lint, format and type checking.
+    "ruff==0.17.6",
+    "mypy==2.4.1",
+    "types-PyYAML==6.0.12.20261206",
+]
+
+[project.scripts]
+sme-agent-framework = "sme_agent_framework:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib"]
+pythonpath = ["tests"]  # shared test helpers: tests/support
+markers = [
+    "integration: needs Postgres (Docker or a local server)",
+    "recovery: DBOS crash-injection experiments (T9)",
+    "real_model: calls a real LLM provider; needs an API key",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.mypy]
+# Name modules by path, so tests/conftest.py and tests/integration/conftest.py do not collide.
+mypy_path = "src:tests"
+explicit_package_bases = true
