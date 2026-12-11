@@ -25,3 +25,4 @@ htmlcov/
 
 # Other
 docs/evidence
+deployment/*.yaml*

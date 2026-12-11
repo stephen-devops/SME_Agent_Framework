@@ -162,36 +162,28 @@ uv export --no-hashes --only-group dev --no-emit-project -o requirements-dev.txt
 
 ## Setting up PostgreSQL
 
-PostgreSQL holds the audit log (T6) and the DBOS system tables (T9). Phase 1 pins
-**PostgreSQL 18.7** (image `postgres:18.7`). Everything else (unit tests, scenarios and the
-in-memory runners) runs without a database.
+PostgreSQL holds the audit log and the DBOS system tables. Phase 1 pins **PostgreSQL 18.7**
+(image `postgres:18.7`). Everything else (unit tests, scenarios and the in-memory runners) runs
+without a database.
 
 ### 1. Start the server
 
-`deployment/docker-compose.yaml` runs a single PostgreSQL container:
-- user, password and database `sme` / `sme-dev-only` / `sme`;
-- data kept in the `pgdata` volume;
-- a health check.
+`deployment/docker-compose.yaml` runs a single PostgreSQL container. Before the first start:
 
-Before starting it, edit the `ports:` line to bind the host address you want. Use
-`127.0.0.1:5432:5432` for a server on your own machine; the file currently binds a specific LAN
-address.
+- set your own user, password and database name in its `environment:` section, and keep them out
+  of version control;
+- edit the `ports:` line to bind the host address you want, for example `127.0.0.1:5432:5432`
+  for a server on your own machine.
 
 ```bash
 docker compose -f deployment/docker-compose.yaml up -d
-docker compose -f deployment/docker-compose.yaml ps        # wait until it reports healthy
+docker compose -f deployment/docker-compose.yaml ps   # wait until it reports healthy
 ```
-
-The credentials are for development only. On anything other than a private development machine:
-- change the password;
-- do not expose port 5432 beyond the hosts that need it;
-- enable TLS;
-- connect as a role that is not a superuser.
 
 ### 2. Tell the framework and the tests where it is
 
 ```bash
-export SME_DATABASE_URL='postgresql://sme:<password>@<host>:5432/sme'
+export SME_DATABASE_URL='postgresql://<user>:<password>@<host>:5432/<database>'
 ```
 
 Check that the server accepts the credentials, and refuses a wrong password:
@@ -233,9 +225,9 @@ uv run ruff format --check src tests
 uv run ruff check src tests
 uv run mypy --strict src/sme_agent_framework tests
 
-uv run pytest                                    # without a database: Postgres tests are skipped
-SME_DATABASE_URL='postgresql://...' uv run pytest   # includes integration/ and recovery/
-uv run pytest -m recovery                        # only the DBOS crash-recovery experiments
+uv run pytest                # without SME_DATABASE_URL: the Postgres tests are skipped
+uv run pytest                # with SME_DATABASE_URL set: includes integration/ and recovery/
+uv run pytest -m recovery    # only the DBOS crash-recovery experiments (needs SME_DATABASE_URL)
 ```
 
 Each PostgreSQL test creates its own uniquely named schemas (`sme_test_*`) and drops them
