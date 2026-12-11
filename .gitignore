@@ -22,3 +22,6 @@ htmlcov/
 .idea/workspace.xml
 .idea/shelf/
 .idea/usage.statistics.xml
+
+# Other
+docs/evidence
