@@ -108,7 +108,7 @@ src/sme_agent_framework/
   persistence/   checkpoints, SQL migrations, DBOS adapter
   connectors/    tool catalogue, connector interfaces, fakes (Xero, Gmail, bank)
   applications/  credit_control: configuration and fixed workflow
-deployment/      docker-compose.yaml (PostgreSQL), SQL migrations, runbook scripts
+deployment/      SQL migrations, runbook scripts
 tests/           unit/, integration/ and recovery/ (need PostgreSQL), scenarios/, support/
 ```
 
