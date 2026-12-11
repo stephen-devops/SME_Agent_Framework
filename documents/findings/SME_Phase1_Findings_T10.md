@@ -59,7 +59,7 @@ None of these were in the Phase 1 scope.
 | DBOS experiment | Segment workflows keyed by event ID; crash injection at the four required points and one more | T9 |
 
 **Size:** about 5,400 lines of source and 5,900 lines of tests. The full suite has 478 tests:
-429 run without a database, 48 need PostgreSQL and 1 needs a real model. `ruff` and `mypy --strict` are clean.
+429 run without a database, 48 need PostgreSQL and 1 needs a real model.
 
 ## 3. What worked
 
@@ -211,10 +211,7 @@ Phase 1 already delivered.
 | **Planning figure** | **15–20** | Some items overlap (stores and leases; container and network rules) |
 
 **Basis and caveats.**
-- **Phase 1 effort was not recorded in developer hours,** so the estimate is built up from the
-  work items rather than scaled from Phase 1's actual effort. Phase 1 was done in AI-assisted
-  sessions, so its calendar time is not a measure of developer-days. From Phase 2 on, record
-  hours by shared and client-specific work, as Design §6.6.9 asks.
+- 
 - **Credit control (Phase 3).** The Design allows 10–15 days. Phase 1 already provides its
   configuration and fixed workflow, which should save 2–3 days if the fixed-workflow style is
   confirmed. Re-estimate after the first real connector integration (Xero or Gmail sandbox), as
