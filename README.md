@@ -190,60 +190,10 @@ password of an existing server, change it on the server, then update `.env` to m
 
 `SME_DATABASE_URL` in `.env` tells the migrations command, the runbook scripts and the Postgres
 tests where the server is. They load the repository's `.env` themselves (with `python-dotenv`);
-importing the framework as a library never reads it. A variable already set in your shell takes
-precedence over `.env`, so you can point a single run elsewhere, or run the tests without the
-database:
-
-```bash
-SME_DATABASE_URL= uv run pytest    # an empty value: the Postgres tests are skipped
-```
+importing the framework as a library never reads it.
 
 Check that the server accepts the credentials, and refuses a wrong password:
 
 ```bash
-uv run python deployment/runbook/pg_auth_check.py
+python deployment/runbook/pg_auth_check.py
 ```
-
-### 3. Create the audit table
-
-Migrations live in `deployment/migrations/`. Each one is applied once, in order, and recorded in
-`schema_migrations` in the target schema:
-
-```bash
-uv run python -m sme_agent_framework.persistence.migrations --schema sme_audit
-```
-
-`0001_audit_log.sql` creates:
-- the `audit_entry` table;
-- triggers that refuse `UPDATE`, `DELETE` and `TRUNCATE` and check each new entry's link to the
-  previous one;
-- two `NOLOGIN` roles: `sme_audit_writer` (insert and read) and `sme_audit_reader` (read only).
-
-Creating the roles needs a superuser or `CREATEROLE`. The application then connects and sets
-its role to `sme_audit_writer`.
-
-### 4. DBOS
-
-DBOS creates and migrates its own tables when it launches, in the schema named by
-`dbos_system_schema` (default `dbos`, see `persistence/dbos_adapter.dbos_config`). It needs no
-manual setup beyond a role allowed to create that schema.
-
-## Running the checks
-
-```bash
-export UV_PROJECT_ENVIRONMENT=.sme_agent_frmwk_venv
-
-uv run ruff format --check src tests
-uv run ruff check src tests
-uv run mypy --strict src/sme_agent_framework tests
-
-uv run pytest                # without SME_DATABASE_URL: the Postgres tests are skipped
-uv run pytest                # with SME_DATABASE_URL in .env or the shell: includes integration/ and recovery/
-uv run pytest -m recovery    # only the DBOS crash-recovery experiments (needs SME_DATABASE_URL)
-```
-
-Each PostgreSQL test creates its own uniquely named schemas (`sme_test_*`) and drops them
-afterwards, so it never touches `public` or the `sme_audit` schema.
-
-The real-model behaviour check (`-m real_model`) is skipped unless `SME_REAL_MODEL` and a
-provider API key are set, for example in a local `.env`.
