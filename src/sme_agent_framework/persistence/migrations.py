@@ -20,6 +20,8 @@ from pathlib import Path
 import psycopg
 from psycopg import sql
 
+from sme_agent_framework.env import load_local_env
+
 # Repository layout (src/sme_agent_framework/persistence/migrations.py -> repo root).
 MIGRATIONS_DIR = Path(__file__).resolve().parents[3] / "deployment" / "migrations"
 
@@ -94,6 +96,7 @@ async def _main(schema: str) -> None:
 
 
 def main() -> None:
+    load_local_env()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--schema", default="public")
     args = parser.parse_args()

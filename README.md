@@ -168,22 +168,34 @@ without a database.
 
 ### 1. Start the server
 
-`deployment/docker-compose.yaml` runs a single PostgreSQL container. Before the first start:
+`deployment/docker-compose.yaml` runs a single PostgreSQL container. Credentials are not stored
+in it: they come from a local `.env` file in the repository root, which git ignores. Before the
+first start:
 
-- set your own user, password and database name in its `environment:` section, and keep them out
-  of version control;
+- copy `.env.example` to `.env` and set `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` and
+  `SME_DATABASE_URL`;
 - edit the `ports:` line to bind the host address you want, for example `127.0.0.1:5432:5432`
   for a server on your own machine.
 
 ```bash
-docker compose -f deployment/docker-compose.yaml up -d
-docker compose -f deployment/docker-compose.yaml ps   # wait until it reports healthy
+cp .env.example .env    # then edit .env
+docker compose --env-file .env -f deployment/docker-compose.yaml up -d
+docker compose --env-file .env -f deployment/docker-compose.yaml ps   # wait until healthy
 ```
+
+The `POSTGRES_*` values only take effect when the data volume is first created. To change the
+password of an existing server, change it on the server, then update `.env` to match.
 
 ### 2. Tell the framework and the tests where it is
 
+`SME_DATABASE_URL` in `.env` tells the migrations command, the runbook scripts and the Postgres
+tests where the server is. They load the repository's `.env` themselves (with `python-dotenv`);
+importing the framework as a library never reads it. A variable already set in your shell takes
+precedence over `.env`, so you can point a single run elsewhere, or run the tests without the
+database:
+
 ```bash
-export SME_DATABASE_URL='postgresql://<user>:<password>@<host>:5432/<database>'
+SME_DATABASE_URL= uv run pytest    # an empty value: the Postgres tests are skipped
 ```
 
 Check that the server accepts the credentials, and refuses a wrong password:
@@ -226,7 +238,7 @@ uv run ruff check src tests
 uv run mypy --strict src/sme_agent_framework tests
 
 uv run pytest                # without SME_DATABASE_URL: the Postgres tests are skipped
-uv run pytest                # with SME_DATABASE_URL set: includes integration/ and recovery/
+uv run pytest                # with SME_DATABASE_URL in .env or the shell: includes integration/ and recovery/
 uv run pytest -m recovery    # only the DBOS crash-recovery experiments (needs SME_DATABASE_URL)
 ```
 

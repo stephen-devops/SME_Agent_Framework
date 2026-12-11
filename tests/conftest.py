@@ -20,12 +20,17 @@ from psycopg import sql
 from sme_agent_framework.applications import credit_control
 from sme_agent_framework.connectors.catalogue import ToolRegistry, phase1_registry
 from sme_agent_framework.core.models import Risk
+from sme_agent_framework.env import load_local_env
 from sme_agent_framework.persistence.migrations import apply_migrations
 
 EXAMPLE_CONFIG = Path(credit_control.__file__).parent / "config"
 
 # Pydantic AI prints a banner on first use; keep test output clean.
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
+
+# The repository's local .env (SME_DATABASE_URL, API keys). Exported variables win, so
+# ``SME_DATABASE_URL= uv run pytest`` still runs without the database.
+load_local_env(Path(__file__).resolve().parents[1] / ".env")
 
 
 @pytest.fixture

@@ -2,9 +2,10 @@
 .sme_agent_frmwk_venv/
 .venv/
 
-# Secrets: LLM API keys for real-model runs (never committed)
+# Secrets: database credentials and LLM API keys live in the local .env (never committed)
 .env
 .env.*
+!.env.example
 
 # Python build and tool caches
 __pycache__/
