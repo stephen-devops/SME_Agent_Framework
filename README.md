@@ -93,7 +93,7 @@ Pinned versions and licences are recorded in `docs/ADOPTION.md`.
 | T7 Agent-loop path (Pydantic AI) | done |
 | T8 Fixed-workflow path | done |
 | T9 DBOS experiment and crash recovery | done |
-| T10 Findings and DBOS go / no-go | to do |
+| T10 Findings and DBOS go / no-go | done: `documents/findings/SME_Phase1_Findings_T10.md` |
 
 ### Layout
 
