@@ -211,7 +211,6 @@ Phase 1 already delivered.
 | **Planning figure** | **15–20** | Some items overlap (stores and leases; container and network rules) |
 
 **Basis and caveats.**
-- 
 - **Credit control (Phase 3).** The Design allows 10–15 days. Phase 1 already provides its
   configuration and fixed workflow, which should save 2–3 days if the fixed-workflow style is
   confirmed. Re-estimate after the first real connector integration (Xero or Gmail sandbox), as

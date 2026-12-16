@@ -70,12 +70,10 @@ suite has 478 tests: 429 need no database, 48 need PostgreSQL and 1 needs a real
 
 ### 1.2 Known gaps and housekeeping found while preparing this document
 
-- `.env.example` is referenced in `.gitignore` but does not exist.
 - The Postgres server on the adjacent machine is reached on a LAN address with no TLS and a
   superuser login (T10 §7).
 - `docs/evidence/` (exit-test spreadsheet, JUnit XML, report script) is gitignored. It needs a
   decision: commit it, or archive it for the handover pack.
-- T10 §6 "Basis and caveats" has an empty first bullet.
 - `credit_control.yaml` still says `style: agent_loop`, but T10 §5 recommends `fixed_workflow`
   (decision Q1).
 
