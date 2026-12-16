@@ -11,7 +11,7 @@ Recorded 9 December 2026. Re-check licence terms whenever a component is upgrade
 | Python interpreter | `.python-version` (exact patch); `requires-python` in `pyproject.toml` (3.12 line) |
 | Direct Python dependencies | `pyproject.toml`, exact `==` pins |
 | All Python dependencies, including transitive ones | `uv.lock` |
-| Postgres server | `deployment/compose.yaml` (image tag) |
+| Postgres server | Not pinned in the repository: the server runs on an adjacent machine; its version is recorded under *Pinned platform components* below |
 | pip-compatible export | `requirements.txt`, `requirements-dev.txt`, generated from `uv.lock` (see below) |
 
 Install or update the environment from the lockfile:
@@ -27,7 +27,7 @@ uv export --no-hashes --only-group dev --no-emit-project -o requirements-dev.txt
 | Component | Version | Licence | Notes |
 |---|---|---|---|
 | CPython | 3.12.16 | PSF-2.0 | Managed by uv |
-| PostgreSQL | 18.7 (image `postgres:18.7`) | PostgreSQL Licence | Minor release of 12 Nov 2026. 19.0 (19 Nov 2026) not adopted: too new for DBOS validation. Pin the image digest once it is pulled. |
+| PostgreSQL | 18.7 | PostgreSQL Licence | Minor release of 12 Nov 2026. Runs on an adjacent machine and is managed outside this repository; the framework connects through `SME_DATABASE_URL` in the local `.env`. 19.0 (19 Nov 2026) not adopted: too new for DBOS validation. Check the server's version (`SELECT version();`) and update this row whenever the server is upgraded. |
 | uv | 0.13.13 | MIT OR Apache-2.0 | Build backend `uv_build` pinned `>=0.13.13,<0.14.0` |
 
 ## Direct runtime dependencies
