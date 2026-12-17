@@ -269,7 +269,7 @@ class TestPermit:
         p, permit_id = await h.permitted("gmail.send_reminder", reminder())
         permit = await h.store.get_permit(permit_id)
         assert permit is not None
-        await h.store.save_permit(replace(permit, client_id="other-client"))
+        h.store._permits[permit_id] = replace(permit, client_id="other-client")  # tampered
         with pytest.raises(ExecutionRefused) as exc:
             await h.executor.execute(p, permit_id)
         assert_refused(exc, ex.PERMIT_MISMATCH)

@@ -252,34 +252,44 @@ async def test_e13_crash_recovery(
     s.shutdown()
 
 
-@pytest.mark.parametrize("style", STYLES)
-async def test_crash_inside_gate_step_asks_the_owner_again(
-    make: MakeStack, admin: AsyncConn, style: Style
-) -> None:
-    """Beyond the note's four points. The gate allowed the approved send, spending the approval,
-    and the process died before DBOS recorded the decision. On recovery the gate judges the send
-    again, finds no unused approval, and asks: safe (nothing sent), but the owner is asked twice.
-    """
-    s = make(style)
-    plan = CrashPlan("inside_gate_step")
-    process = s.boot(model(style), plan)
-    start = await s.start_event()
-    await s.run_until_crash(process, "start", start)
-    approval = await s.decide(Approve())
-    plan.arm()
-    assert await s.run_until_crash(process, "resume", approval)
+# Crashes inside the gate, around the owner's approval (DBOS GO condition 2). For each: the
+# decisions recorded for the send, and which of the allows was a recovered re-issue.
+GATE_CASES: dict[CrashPoint, tuple[list[str], list[bool]]] = {
+    # Permit saved, then died before DBOS recorded the decision: the same permit is returned and
+    # nothing new is recorded.
+    "inside_gate_step": (["ask", "allow"], [False]),
+    # Approval spent, then died before the decision was audited: issued again, recorded once.
+    "after_approval_spent": (["ask", "allow"], [True]),
+    # Decision audited, then died before the permit was saved: issued again under the same ID.
+    "before_permit_saved": (["ask", "allow", "allow"], [False, True]),
+}
+GATE_IDS = [(style, point) for style in STYLES for point in GATE_CASES]
 
-    s.boot(model(style))
-    await segment_result(approval)
-    assert await s.status() == "awaiting_approval"
-    assert send_attempts(s) == 0 and s.world.gmail.sent == []
+
+@pytest.mark.parametrize(("style", "point"), GATE_IDS, ids=[f"{s}-{p}" for s, p in GATE_IDS])
+async def test_crash_inside_the_gate_does_not_ask_the_owner_again(
+    make: MakeStack, admin: AsyncConn, style: Style, point: CrashPoint
+) -> None:
+    s = make(style)
+    plan = CrashPlan(point)
+    _, start, approval = await run_matter(s, plan)
+
+    assert plan.fired and s.boots == 2
+    assert await s.status() == "completed"  # one approval was enough
+    await assert_segments_succeeded(start, approval)
+    assert send_attempts(s) == 1 and len(s.world.gmail.sent) == 1
+    entry = await send_entry(s)
+    assert entry.state == "SUCCEEDED"
+
     assert (await verify_chain(admin)).ok
-    decisions = [
-        e.entry.payload["verdict"]
-        for e in await read_entries(admin)
-        if e.entry.kind == "decision" and e.entry.payload.get("tool") == SENDS
-    ]
-    assert decisions == ["ask", "allow", "ask"]  # the allow is recorded, then asked again
+    decisions, recovered = GATE_CASES[point]
+    trail = await read_entries(admin, action_id=entry.action_id)
+    sent = [e.entry.payload for e in trail if e.entry.kind == "decision"]
+    assert [d["verdict"] for d in sent] == decisions
+    allows = [d for d in sent if d["verdict"] == "allow"]
+    assert [d.get("recovered", False) for d in allows] == recovered
+    assert len({d["permit_id"] for d in allows}) == 1  # one permit, however often it was issued
+    assert [e.entry.kind for e in trail].count("approval") == 1  # the owner was asked once
     s.shutdown()
 
 

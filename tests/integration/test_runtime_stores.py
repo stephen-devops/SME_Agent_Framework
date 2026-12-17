@@ -405,6 +405,39 @@ class TestAuthorisation:
         )
         assert sum(u is not None for u in used) == 1
 
+    async def test_grant_links_the_approval_to_its_permit(self, backend: Backend) -> None:
+        store = auth_stores(backend)()
+        assert await store.find_grant("run-1:c1", "d1") is None
+        await store.save_approval(approval())
+        used = await store.consume_approval("run-1:c1", "d1", NOW, permit_id="permit_1")
+        assert used == replace(approval(), consumed=True, permit_id="permit_1")
+
+        grant = await store.find_grant("run-1:c1", "d1")  # spent, permit not yet saved
+        assert grant is not None and grant.approval == used and grant.permit is None
+        await store.save_permit(permit())
+        grant = await store.find_grant("run-1:c1", "d1")
+        assert grant is not None and grant.permit == permit()
+        assert await store.find_grant("run-1:c1", "other-digest") is None
+        assert await store.find_grant("other-action", "d1") is None
+
+        await store.release_approval("appr-1")
+        assert await store.find_grant("run-1:c1", "d1") is None
+
+    async def test_latest_grant_wins(self, backend: Backend) -> None:
+        store = auth_stores(backend)()
+        await store.save_approval(approval("appr-a"))
+        await store.save_approval(approval("appr-b"))
+        await store.consume_approval("run-1:c1", "d1", NOW, permit_id="permit_a")
+        await store.consume_approval("run-1:c1", "d1", NOW, permit_id="permit_b")
+        grant = await store.find_grant("run-1:c1", "d1")
+        assert grant is not None and grant.approval.approval_id == "appr-b"
+
+    async def test_saving_a_permit_again_keeps_the_first(self, backend: Backend) -> None:
+        store = auth_stores(backend)()
+        await store.save_permit(permit())
+        await store.save_permit(permit(expires_at=LATER + timedelta(hours=1)))
+        assert await store.get_permit("permit_1") == permit()
+
     async def test_turn_slot_goes_to_the_first_claimant(self, backend: Backend) -> None:
         store = auth_stores(backend)()
         assert await store.claim_turn_slot("run-1", 0, "a1") == "a1"
@@ -635,7 +668,9 @@ class TestPostgresRoles:
             await runner_events.take_approval("evt-2")
             await state.save(thread_checkpoint(), expected_revision=0)
             # The gate spends the approval and issues a permit; the executor spends it.
-            assert await gate.consume_approval("run-1:c1", "d1", NOW) is not None
+            spent = await gate.consume_approval("run-1:c1", "d1", NOW, permit_id="permit_1")
+            assert spent is not None
+            assert await gate.find_grant("run-1:c1", "d1") is not None
             await gate.clear_pending("run-1:c1")
             await gate.save_permit(permit())
             assert await gate.count_permits("thread-1", risks=["external_message"]) == 1

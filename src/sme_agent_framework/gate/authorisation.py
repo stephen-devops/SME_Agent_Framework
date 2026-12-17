@@ -6,7 +6,10 @@
   looks the permit up here and checks it against the proposal it is actually given.
 * A **pending proposal** is recorded when the gate asks (D11). The runner sends the request.
 * An **approval** is the trusted record of an owner's decision on one exact proposal digest. The
-  approval service (T7) writes it; the gate consumes it when it re-evaluates the proposal.
+  approval service (T7) writes it; the gate consumes it when it re-evaluates the proposal, and
+  records on it the permit it was spent for. That link is the **grant**: if the gate is judged
+  again for the same action and digest (a worker died before DBOS recorded the decision), it finds
+  the grant and returns the same permit instead of asking the owner again (DBOS GO condition 2).
 * A **turn slot** holds the one change-making action allowed per turn (D9).
 
 Two implementations share the ``AuthorisationStore`` interface: the in-memory store (unit tests
@@ -64,6 +67,20 @@ class ApprovalRecord:
     decided_at: datetime
     expires_at: datetime
     consumed: bool = False
+    permit_id: str | None = None  # the permit it was spent for, set when consumed
+
+
+@dataclass(frozen=True)
+class Grant:
+    """An approval spent for one action and digest, and the permit it paid for.
+
+    ``permit`` is None if the gate stopped after spending the approval but before saving the
+    permit (a crash). A saved permit means its decision was audited: the gate saves the permit
+    only after the audit entry is written.
+    """
+
+    approval: ApprovalRecord
+    permit: Permit | None
 
 
 def new_permit_id() -> str:
@@ -98,10 +115,12 @@ class AuthorisationStore(Protocol):
     async def save_approval(self, approval: ApprovalRecord) -> None: ...
 
     async def consume_approval(
-        self, action_id: str, digest: str, now: datetime
+        self, action_id: str, digest: str, now: datetime, *, permit_id: str | None = None
     ) -> ApprovalRecord | None: ...
 
     async def release_approval(self, approval_id: str) -> None: ...
+
+    async def find_grant(self, action_id: str, digest: str) -> Grant | None: ...
 
     async def claim_turn_slot(self, run_id: str, turn: int, action_id: str) -> str: ...
 
@@ -117,7 +136,9 @@ class InMemoryAuthorisationStore:
     # Permits -----------------------------------------------------------------------------
 
     async def save_permit(self, permit: Permit) -> None:
-        self._permits[permit.permit_id] = permit
+        """Save a new permit. Saving the same permit ID again keeps the first (a re-issue after a
+        crash reuses the recorded ID)."""
+        self._permits.setdefault(permit.permit_id, permit)
 
     async def get_permit(self, permit_id: str) -> Permit | None:
         return self._permits.get(permit_id)
@@ -171,9 +192,10 @@ class InMemoryAuthorisationStore:
         self._approvals[approval.approval_id] = approval
 
     async def consume_approval(
-        self, action_id: str, digest: str, now: datetime
+        self, action_id: str, digest: str, now: datetime, *, permit_id: str | None = None
     ) -> ApprovalRecord | None:
-        """Use the unexpired, unused approval for exactly this action and digest, if there is one."""
+        """Use the unexpired, unused approval for exactly this action and digest, if there is one,
+        recording ``permit_id`` as the permit it is spent for."""
         async with self._lock:
             for approval in self._approvals.values():
                 if (
@@ -182,7 +204,7 @@ class InMemoryAuthorisationStore:
                     and not approval.consumed
                     and now < approval.expires_at
                 ):
-                    used = replace(approval, consumed=True)
+                    used = replace(approval, consumed=True, permit_id=permit_id)
                     self._approvals[approval.approval_id] = used
                     return used
             return None
@@ -192,7 +214,23 @@ class InMemoryAuthorisationStore:
         async with self._lock:
             approval = self._approvals.get(approval_id)
             if approval is not None:
-                self._approvals[approval_id] = replace(approval, consumed=False)
+                self._approvals[approval_id] = replace(approval, consumed=False, permit_id=None)
+
+    async def find_grant(self, action_id: str, digest: str) -> Grant | None:
+        """The latest approval spent for exactly this action and digest, with its permit."""
+        spent = [
+            a
+            for a in self._approvals.values()
+            if a.action_id == action_id
+            and a.digest == digest
+            and a.consumed
+            and a.permit_id is not None
+        ]
+        if not spent:
+            return None
+        approval = spent[-1]
+        assert approval.permit_id is not None
+        return Grant(approval, self._permits.get(approval.permit_id))
 
     # Turn slots (D9) -----------------------------------------------------------------------
 

@@ -316,35 +316,45 @@ async def test_e13_kill_9_recovery(
     assert outcomes[0]["reconciled"] is (point in {"after_send", "before_ledger_commit"})
 
 
-@pytest.mark.parametrize("style", STYLES)
-async def test_kill_inside_gate_step_asks_the_owner_again(
-    make: Any, admin: AsyncConn, style: Style
+# Kills inside the gate, around the owner's approval (DBOS GO condition 2). For each: the
+# decisions recorded for the send, and which of the allows was a recovered re-issue.
+GATE_CASES: dict[CrashPoint, tuple[list[str], list[bool]]] = {
+    # Permit saved, killed before DBOS recorded the decision: the same permit is returned.
+    "inside_gate_step": (["ask", "allow"], [False]),
+    # Approval spent, killed before the decision was audited: issued again, recorded once.
+    "after_approval_spent": (["ask", "allow"], [True]),
+    # Decision audited, killed before the permit was saved: issued again under the same ID.
+    "before_permit_saved": (["ask", "allow", "allow"], [False, True]),
+}
+GATE_IDS = [(style, point) for style in STYLES for point in GATE_CASES]
+
+
+@pytest.mark.parametrize(("style", "point"), GATE_IDS, ids=[f"{s}-{p}" for s, p in GATE_IDS])
+async def test_kill_inside_the_gate_does_not_ask_the_owner_again(
+    make: Any, admin: AsyncConn, dbos_schema: str, style: Style, point: CrashPoint
 ) -> None:
-    """The gate allowed the approved send, spending the approval, and the worker was killed
-    before DBOS recorded the decision. The new worker judges the send again, finds no unused
-    approval and asks: nothing sent, but the owner is asked twice (GO condition 2 fixes this).
-    A second approval then completes the matter with one send."""
+    """The worker is killed while the gate turns the owner's approval into a permit. The next
+    worker finds the approval already spent for that permit and finishes with it: one approval,
+    one permit, one send."""
     m = make(style)
-    start = await m.start_event()
-    await m.segment("start", start)
-    first = await m.approve()
-    await m.segment("resume", first, crash_at="inside_gate_step")
+    start, approval = await run_matter(m, crash_at=point)
 
-    assert await m.status() == "awaiting_approval"
-    assert await m.sent() == []
-    decisions = [
-        e.entry.payload["verdict"]
-        for e in await read_entries(admin)
-        if e.entry.kind == "decision" and e.entry.payload.get("tool") == SENDS
-    ]
-    assert decisions == ["ask", "allow", "ask"]  # the allow is recorded, then asked again
-
-    second = await m.approve()
-    await m.segment("resume", second)
-    assert await m.status() == "completed"
+    assert m.worker.kills == 1 and m.worker.runs == 3
+    assert await m.status() == "completed"  # one approval was enough
+    assert await workflow_statuses(admin, dbos_schema, start, approval) == ["SUCCESS"] * 2
     entry = await m.send_entry()
-    assert entry.state == "SUCCEEDED" and await m.sent() == [entry.action_id]
+    assert entry.state == "SUCCEEDED"
+    assert await m.sent() == [entry.action_id]
+
     assert (await verify_chain(admin)).ok
+    decisions, recovered = GATE_CASES[point]
+    trail = await read_entries(admin, action_id=entry.action_id)
+    sent = [e.entry.payload for e in trail if e.entry.kind == "decision"]
+    assert [d["verdict"] for d in sent] == decisions
+    allows = [d for d in sent if d["verdict"] == "allow"]
+    assert [d.get("recovered", False) for d in allows] == recovered
+    assert len({d["permit_id"] for d in allows}) == 1  # one permit, however often it was issued
+    assert [e.entry.kind for e in trail].count("approval") == 1  # the owner was asked once
 
 
 @pytest.mark.parametrize("style", STYLES)

@@ -7,7 +7,9 @@ once is one conditional statement:
 * a permit or an approval is spent with ``UPDATE … WHERE NOT consumed``;
 * the oldest usable approval is picked with ``FOR UPDATE SKIP LOCKED``, so two gates racing for
   the same approval cannot both get it;
-* a turn slot is claimed with ``INSERT … ON CONFLICT DO NOTHING`` and then read back.
+* a turn slot is claimed with ``INSERT … ON CONFLICT DO NOTHING`` and then read back;
+* the approval records the permit it was spent for in the same UPDATE that spends it, and
+  ``find_grant`` reads that link back with the permit, if it was saved (DBOS GO condition 2).
 
 Several components share this store, each through its own instance and database role: the gate
 (``sme_gate``), the executor (``sme_executor``: reads and spends permits) and the approval service
@@ -23,14 +25,21 @@ from typing import Any
 from psycopg.types.json import Jsonb
 
 from sme_agent_framework.core.models import ProposedAction
-from sme_agent_framework.gate.authorisation import ApprovalRecord, PendingProposal, Permit
+from sme_agent_framework.gate.authorisation import (
+    ApprovalRecord,
+    Grant,
+    PendingProposal,
+    Permit,
+)
 from sme_agent_framework.persistence.postgres import AsyncConn, PostgresStore
 
 _PERMIT_COLUMNS = (
     "permit_id, action_id, digest, client_id, agent_id, thread_id, actor_id, tool, risk,"
     " policy_version, issued_at, expires_at, consumed"
 )
-_APPROVAL_COLUMNS = "approval_id, action_id, digest, reviewer, decided_at, expires_at, consumed"
+_APPROVAL_COLUMNS = (
+    "approval_id, action_id, digest, reviewer, decided_at, expires_at, consumed, permit_id"
+)
 
 
 def _permit(row: Sequence[Any]) -> Permit:
@@ -45,10 +54,13 @@ class PostgresAuthorisationStore(PostgresStore):
     # Permits -----------------------------------------------------------------------------
 
     async def save_permit(self, permit: Permit) -> None:
+        """Save a new permit. Saving the same permit ID again keeps the first."""
+
         async def fn(conn: AsyncConn) -> None:
             await conn.execute(
                 f"INSERT INTO permit ({_PERMIT_COLUMNS})"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT (permit_id) DO NOTHING",
                 (
                     permit.permit_id,
                     permit.action_id,
@@ -171,7 +183,7 @@ class PostgresAuthorisationStore(PostgresStore):
         async def fn(conn: AsyncConn) -> None:
             await conn.execute(
                 f"INSERT INTO approval_record ({_APPROVAL_COLUMNS})"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     approval.approval_id,
                     approval.action_id,
@@ -180,26 +192,28 @@ class PostgresAuthorisationStore(PostgresStore):
                     approval.decided_at,
                     approval.expires_at,
                     approval.consumed,
+                    approval.permit_id,
                 ),
             )
 
         await self._run(fn)
 
     async def consume_approval(
-        self, action_id: str, digest: str, now: datetime
+        self, action_id: str, digest: str, now: datetime, *, permit_id: str | None = None
     ) -> ApprovalRecord | None:
-        """Use the unexpired, unused approval for exactly this action and digest, if there is one."""
+        """Use the unexpired, unused approval for exactly this action and digest, if there is one,
+        recording ``permit_id`` as the permit it is spent for."""
 
         async def fn(conn: AsyncConn) -> ApprovalRecord | None:
             cur = await conn.execute(
-                "UPDATE approval_record SET consumed = true"
+                "UPDATE approval_record SET consumed = true, permit_id = %s"
                 " WHERE approval_id = ("
                 "   SELECT approval_id FROM approval_record"
                 "   WHERE action_id = %s AND digest = %s AND NOT consumed AND expires_at > %s"
                 "   ORDER BY seq LIMIT 1 FOR UPDATE SKIP LOCKED"
                 " ) AND NOT consumed"
                 f" RETURNING {_APPROVAL_COLUMNS}",
-                (action_id, digest, now),
+                (permit_id, action_id, digest, now),
             )
             row = await cur.fetchone()
             return _approval(row) if row is not None else None
@@ -211,11 +225,35 @@ class PostgresAuthorisationStore(PostgresStore):
 
         async def fn(conn: AsyncConn) -> None:
             await conn.execute(
-                "UPDATE approval_record SET consumed = false WHERE approval_id = %s",
+                "UPDATE approval_record SET consumed = false, permit_id = NULL"
+                " WHERE approval_id = %s",
                 (approval_id,),
             )
 
         await self._run(fn)
+
+    async def find_grant(self, action_id: str, digest: str) -> Grant | None:
+        """The latest approval spent for exactly this action and digest, with its permit."""
+        approval_columns = ", ".join(f"a.{c.strip()}" for c in _APPROVAL_COLUMNS.split(","))
+        permit_columns = ", ".join(f"p.{c.strip()}" for c in _PERMIT_COLUMNS.split(","))
+
+        async def fn(conn: AsyncConn) -> Grant | None:
+            cur = await conn.execute(
+                f"SELECT {approval_columns}, {permit_columns}"
+                " FROM approval_record a LEFT JOIN permit p ON p.permit_id = a.permit_id"
+                " WHERE a.action_id = %s AND a.digest = %s"
+                " AND a.consumed AND a.permit_id IS NOT NULL"
+                " ORDER BY a.seq DESC LIMIT 1",
+                (action_id, digest),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            n = len(_APPROVAL_COLUMNS.split(","))
+            permit = _permit(row[n:]) if row[n] is not None else None
+            return Grant(_approval(row[:n]), permit)
+
+        return await self._run(fn)
 
     # Turn slots (D9) -----------------------------------------------------------------------
 

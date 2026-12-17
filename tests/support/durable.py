@@ -49,6 +49,7 @@ from sme_agent_framework.core.interfaces import Connector
 from sme_agent_framework.core.models import GateDecision, ProposedAction, ToolResult
 from sme_agent_framework.execution.executor import GovernedToolExecutor
 from sme_agent_framework.execution.idempotency import ActionLedger, LedgerEntry, LedgerState
+from sme_agent_framework.gate.authorisation import ApprovalRecord, AuthorisationStore, Permit
 from sme_agent_framework.gate.engine import SMEGate
 from sme_agent_framework.persistence.dbos_adapter import (
     DBOSDurable,
@@ -74,6 +75,10 @@ CrashPoint = Literal[
     "after_send",
     "before_ledger_commit",
     "inside_gate_step",
+    # Inside the gate, around the approval (DBOS GO condition 2): the approval spent but the
+    # decision not yet audited; the decision audited but the permit not yet saved.
+    "after_approval_spent",
+    "before_permit_saved",
 ]
 AUDIT_WRITER = "sme_audit_writer"
 
@@ -158,6 +163,31 @@ class CrashingDurable:
         ):
             await self._plan.crash()
         return result
+
+
+class CrashingStore:
+    """The gate's authorisation store, crashing inside the gate: just after an approval is spent,
+    or just before a permit is saved. Everything else passes straight through."""
+
+    def __init__(self, inner: AuthorisationStore, plan: CrashPlan | None):
+        self.inner = inner
+        self._plan = plan
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    async def consume_approval(
+        self, action_id: str, digest: str, now: datetime, *, permit_id: str | None = None
+    ) -> ApprovalRecord | None:
+        approval = await self.inner.consume_approval(action_id, digest, now, permit_id=permit_id)
+        if approval is not None and self._plan and self._plan.due("after_approval_spent"):
+            await self._plan.crash()
+        return approval
+
+    async def save_permit(self, permit: Permit) -> None:
+        if self._plan and self._plan.due("before_permit_saved"):
+            await self._plan.crash()
+        await self.inner.save_permit(permit)
 
 
 class CrashingGate:
@@ -330,7 +360,8 @@ class DurableStack:
             "audit": self.audit,
             "clock": lambda: self.now,
         }
-        gate = CrashingGate(SMEGate(**common, store=self.gate_store, facts=self.facts), plan)
+        gate_store = CrashingStore(self.gate_store, plan)
+        gate = CrashingGate(SMEGate(**common, store=gate_store, facts=self.facts), plan)
         executor = GovernedToolExecutor(
             **common,
             store=self.executor_store,

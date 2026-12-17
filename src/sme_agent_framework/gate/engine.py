@@ -16,11 +16,21 @@ Order of evaluation for one proposal:
    deny beats ask beats allow. A rule that fails to run (for example, facts unavailable) denies.
 8. **Default** (D8): if no rule gave a verdict, deny money, delete and external_message tools;
    allow reads and internal writes.
-9. An ask is turned into an allow only by an unused, unexpired approval of exactly this action and
-   digest. Denials are never overridden.
+9. An ask is turned into an allow only by an approval of exactly this action and digest.
+   Denials are never overridden. First the gate looks for a **grant**: an approval already spent
+   for this action and digest (DBOS GO condition 2). That happens when a worker died after the
+   gate decided but before DBOS recorded the decision, so the decision is made again:
+
+   * the grant's permit was saved and has not expired: return that permit unchanged. A permit is
+     saved only after its decision is audited, so nothing new is recorded;
+   * the permit was never saved (the worker died in between): issue it again under the same
+     permit ID, recorded with ``"recovered": true``, as long as the approval has not expired.
+
+   Otherwise it spends an unused, unexpired approval, recording on it the permit being issued.
 10. Record the decision through AuditSink. If it cannot be recorded, deny, issue nothing and
-    return any approval used.
-    Then store the permit (allow) or the pending proposal (ask).
+    return any approval spent by this call.
+    Then store the permit (allow) or the pending proposal (ask). The permit is stored last, so a
+    saved permit always has its decision in the audit log.
 
 The gate never calls a connector, holds no write credentials and never trusts the LLM's account of
 a fact: business facts come only from the FactsProvider.
@@ -42,6 +52,7 @@ from sme_agent_framework.core.models import (
     Verdict,
 )
 from sme_agent_framework.gate.authorisation import (
+    ApprovalRecord,
     AuthorisationStore,
     PendingProposal,
     Permit,
@@ -77,6 +88,17 @@ def _single(verdict: Verdict, rule: str, reason: str) -> _Judgement:
     return _Judgement(verdict, reason, [rule])
 
 
+def _approved(judgement: _Judgement, approval: ApprovalRecord) -> _Judgement:
+    """An ask resolved by the owner's approval. The same inputs always give the same decision,
+    so a decision made again after a crash reads exactly like the first."""
+    return _Judgement(
+        "allow",
+        f"approved by {approval.reviewer} ({judgement.reason})",
+        [*judgement.rule_ids, f"approval:{approval.approval_id}"],
+        judgement.rule_verdicts,
+    )
+
+
 class SMEGate:
     def __init__(
         self,
@@ -104,22 +126,36 @@ class SMEGate:
         digest = p.action_digest()
         judgement = await self._judge(p, now)
 
-        approval_id: str | None = None
+        approval: ApprovalRecord | None = None
+        spent_here = False  # this call spent the approval (and returns it if not recorded)
+        recovered = False  # re-issuing a permit whose save was interrupted
         if judgement.verdict == "ask":
-            approval = await self._store.consume_approval(p.action_id, digest, now)
-            if approval is not None:
-                approval_id = approval.approval_id
-                judgement = _Judgement(
-                    "allow",
-                    f"approved by {approval.reviewer} ({judgement.reason})",
-                    [*judgement.rule_ids, f"approval:{approval.approval_id}"],
-                    judgement.rule_verdicts,
+            grant = await self._store.find_grant(p.action_id, digest)
+            if grant is not None and grant.permit is not None:
+                if now < grant.permit.expires_at:
+                    # Decided, audited and issued before: the same answer, nothing new recorded.
+                    approved = _approved(judgement, grant.approval)
+                    return GateDecision(
+                        verdict="allow",
+                        reason=approved.reason,
+                        rule_ids=approved.rule_ids,
+                        permit_id=grant.permit.permit_id,
+                    )
+            elif grant is not None and now < grant.approval.expires_at:
+                approval, recovered = grant.approval, True
+            if approval is None:
+                approval = await self._store.consume_approval(
+                    p.action_id, digest, now, permit_id=new_permit_id()
                 )
+                spent_here = approval is not None
+            if approval is not None:
+                judgement = _approved(judgement, approval)
+        approval_id = approval.approval_id if approval is not None else None
 
         permit: Permit | None = None
         if judgement.verdict == "allow":
             permit = Permit(
-                permit_id=new_permit_id(),
+                permit_id=(approval.permit_id if approval else None) or new_permit_id(),
                 action_id=p.action_id,
                 digest=digest,
                 client_id=p.client_id,
@@ -144,12 +180,14 @@ class SMEGate:
             created_at=now,
             payload=self._audit_payload(p, digest, judgement, permit, approval_id),
         )
+        if recovered:
+            entry.payload["recovered"] = True
         try:
             await self._audit.append(entry)
         except Exception:  # noqa: BLE001 - any audit failure must fail closed
             # No decision is acted on unless it is recorded (T6; Impl. Ch. 15), and an
             # approval is not spent on a decision that was never acted on.
-            if approval_id is not None:
+            if spent_here and approval_id is not None:
                 await self._store.release_approval(approval_id)
             return GateDecision(
                 verdict="deny",

@@ -310,19 +310,50 @@ Impl. Ch. 13.1, 14.
       the vendor, a SUCCEEDED ledger entry, both workflows SUCCESS, and an audit trail identical
       to a run without a crash. A kill between the send and the ledger commit is settled by
       asking the vendor;
-    - a kill inside the gate step: nothing sent, the owner is asked again (C2 removes this), and
-      a second approval completes with one send;
+    - a kill inside the gate step: nothing sent, and (before C2) the owner was asked again; C2
+      replaced this test with the three gate cases below;
     - a kill after the send with the vendor's search down: UNKNOWN, nothing resent; a later
       `reconcile` from a fresh worker confirms the one send.
   - **Check that the tests can fail.** With each new worker given an empty in-memory ledger
     (forgetting the dead worker's claim), the kill cases fail. No second send happened even
     then: the Postgres permit is single-use, so the retry was refused. That is a second,
     independent layer of protection.
-- [ ] **C2 Idempotent gate per (action_id, digest).**
+- [x] **C2 Idempotent gate per (action_id, digest).**
   - If the gate has already issued a permit for an approval, return that permit instead of
     judging again and asking the owner a second time.
   - Make "spend the approval" and "issue the permit" one transaction, keyed by
     (action_id, digest).
+  - **Result.** Not one database transaction: the audit entry sits between spending the approval
+    and saving the permit, and the audit log is a separate store under its own role. Instead the
+    steps are linked so that a crash between any two of them can be finished later:
+    - the approval records the `permit_id` it was spent for (`approval_record.permit_id`, added
+      by migration `0003_approval_grant.sql`, with the gate's `UPDATE (consumed, permit_id)`
+      grant);
+    - before spending an approval, the gate calls `find_grant(action_id, digest)`. If the
+      permit exists and has not expired, it is returned as is, with no new audit entry. If the
+      approval was spent but the permit never saved, the same permit ID is issued again and the
+      decision audited with `"recovered": true`;
+    - the permit is saved only after its decision is audited, and `save_permit` keeps the first
+      copy (`ON CONFLICT DO NOTHING`);
+    - a grant never overrides a deny, covers only its own digest, and lapses with the permit
+      (or, if the permit was never saved, with the approval). After that the owner is asked
+      again.
+  - Tests: gate unit tests (`tests/unit/test_gate.py`), grant contract tests on both backends
+    (`tests/integration/test_runtime_stores.py`), and three gate crash points × both styles:
+    in process on both backends (`test_crash_inside_the_gate_does_not_ask_the_owner_again`, 12
+    cases) and with a real SIGKILL (`test_kill_inside_the_gate_does_not_ask_the_owner_again`, 6
+    cases):
+
+    | Crash point | Decisions for the send | Result |
+    |---|---|---|
+    | `inside_gate_step` (permit saved, step not recorded) | ask, allow | same permit returned |
+    | `after_approval_spent` (before the audit entry) | ask, allow (recovered) | re-issued once |
+    | `before_permit_saved` (after the audit entry) | ask, allow, allow (recovered) | same permit ID |
+
+    Every case: completed with one approval, one send at the vendor, ledger SUCCEEDED, audit
+    chain verifies.
+  - **Check that the tests can fail.** With the grant lookup removed from the gate, all 18 crash
+    cases fail.
 - [ ] **C3 Idempotent event read and checkpoint save per run ID.**
   - Re-taking an already-taken event for the same run returns it instead of raising
     `EventAlreadyProcessed`.
@@ -358,7 +389,7 @@ in `deployment/runbook/`.
 **Acceptance:**
 - [x] E13 (real-kill version): every case ends with one confirmed send, or UNKNOWN then
       reconciled; never two sends; both styles.
-- [ ] A crash inside the gate step does not ask the owner a second time.
+- [x] A crash inside the gate step does not ask the owner a second time.
 - [ ] A crash after an event is taken, or after a checkpoint is saved, recovers to completion.
 - [ ] Two workers never dispatch the same action. The loser of the lease race backs off.
 - [ ] The drain procedure has been run once, with the result recorded.

@@ -466,8 +466,90 @@ class TestApproval:
         assert await h.store.get_pending(p.action_id) is None
         assert h.audit.entries[-1].payload["approval_id"] == "appr-1"
 
-        # Single use: the next evaluation asks again.
+        # Single use: another action with the same arguments is asked about.
+        other = h.propose("bank.pay", payment("400.00"), call_id="c2", turn=1)
+        assert_decision(await h.gate.evaluate(other), "ask", TV)
+
+    async def test_judging_the_same_action_again_returns_the_same_permit(self, h: Harness) -> None:
+        """A worker died after the gate allowed the approved action but before DBOS recorded the
+        decision, so it is judged again (DBOS GO condition 2). Same answer, same permit, nothing
+        new recorded, no second request to the owner."""
+        p = h.propose("bank.pay", payment("400.00"))
+        await h.gate.evaluate(p)
+        h.approve(p)
+        first = await h.gate.evaluate(p)
+        recorded = len(h.audit.entries)
+
+        again = await h.gate.evaluate(p)
+        assert again == first
+        assert len(h.audit.entries) == recorded
+        assert await h.store.get_pending(p.action_id) is None
+
+    async def test_same_permit_even_in_a_resumed_run_and_turn(self, h: Harness) -> None:
+        p = h.propose("bank.pay", payment("400.00"), turn=3)
+        await h.gate.evaluate(p)
+        h.approve(p)
+        first = await h.gate.evaluate(p)
+        resumed = h.propose(
+            "bank.pay", payment("400.00"), turn=0, run_id="run-2", action_id=p.action_id
+        )
+        assert (await h.gate.evaluate(resumed)).permit_id == first.permit_id
+
+    async def test_permit_interrupted_before_it_was_saved_is_issued_again(self, h: Harness) -> None:
+        """The worker died after spending the approval but before saving the permit: the permit
+        is issued again under the same ID, recorded as recovered, and saved."""
+        p = h.propose("bank.pay", payment("400.00"))
+        await h.gate.evaluate(p)
+        h.approve(p)
+        spent = await h.store.consume_approval(
+            p.action_id, p.action_digest(), h.now, permit_id="permit_interrupted"
+        )
+        assert spent is not None and await h.store.get_permit("permit_interrupted") is None
+
+        d = await h.gate.evaluate(p)
+        assert_decision(d, "allow", TV, "approval:appr-1")
+        assert d.permit_id == "permit_interrupted"
+        permit = await h.store.get_permit("permit_interrupted")
+        assert permit is not None and permit.digest == p.action_digest()
+        last = h.audit.entries[-1].payload
+        assert last["recovered"] is True and last["permit_id"] == "permit_interrupted"
+        # And once saved, judging again returns it with nothing more recorded.
+        recorded = len(h.audit.entries)
+        assert (await h.gate.evaluate(p)).permit_id == "permit_interrupted"
+        assert len(h.audit.entries) == recorded
+
+    async def test_expired_grant_asks_again(self, h: Harness) -> None:
+        p = h.propose("bank.pay", payment("400.00"))
+        await h.gate.evaluate(p)
+        h.approve(p)
+        assert_decision(await h.gate.evaluate(p), "allow")
+        h.now += engine.DEFAULT_PERMIT_TTL  # the permit has expired; its authority is gone
         assert_decision(await h.gate.evaluate(p), "ask", TV)
+
+    async def test_interrupted_grant_with_expired_approval_asks_again(self, h: Harness) -> None:
+        p = h.propose("bank.pay", payment("400.00"))
+        await h.gate.evaluate(p)
+        h.approve(p, expires_in=timedelta(minutes=10))
+        await h.store.consume_approval(p.action_id, p.action_digest(), h.now, permit_id="permit_x")
+        h.now += timedelta(minutes=10)
+        assert_decision(await h.gate.evaluate(p), "ask", TV)
+        assert await h.store.get_permit("permit_x") is None
+
+    async def test_a_grant_never_overrides_a_denial(self, h: Harness) -> None:
+        p = h.propose("bank.pay", payment("400.00"))
+        await h.gate.evaluate(p)
+        h.approve(p)
+        assert_decision(await h.gate.evaluate(p), "allow")
+        h.config = replace(h.config, agent=h.config.agent.model_copy(update={"enabled": False}))
+        assert_decision(await h.gate.evaluate(p), "deny", engine.AGENT_DISABLED)
+
+    async def test_a_grant_covers_only_its_digest(self, h: Harness) -> None:
+        p = h.propose("bank.pay", payment("400.00"))
+        await h.gate.evaluate(p)
+        h.approve(p)
+        assert_decision(await h.gate.evaluate(p), "allow")
+        edited = h.propose("bank.pay", payment("450.00"), action_id=p.action_id)
+        assert_decision(await h.gate.evaluate(edited), "ask", TV)
 
     async def test_approval_survives_resume_in_a_new_run(self, h: Harness) -> None:
         p = h.propose("bank.pay", payment("400.00"), turn=3)
