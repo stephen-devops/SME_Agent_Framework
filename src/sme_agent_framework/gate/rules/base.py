@@ -18,7 +18,7 @@ from sme_agent_framework.connectors.catalogue import ToolSpec
 from sme_agent_framework.core.configuration import ClientConfig
 from sme_agent_framework.core.interfaces import FactsProvider
 from sme_agent_framework.core.models import ProposedAction, Verdict
-from sme_agent_framework.gate.authorisation import InMemoryAuthorisationStore
+from sme_agent_framework.gate.authorisation import AuthorisationStore
 
 STRICTNESS: dict[Verdict, int] = {"allow": 0, "ask": 1, "deny": 2}
 
@@ -37,7 +37,7 @@ class RuleContext:
     facts: FactsProvider
     client: ClientConfig
     now: datetime  # timezone-aware
-    store: InMemoryAuthorisationStore
+    store: AuthorisationStore
 
 
 class Rule(Protocol):

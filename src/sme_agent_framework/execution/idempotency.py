@@ -15,8 +15,9 @@ Transitions are compare-and-swap: the caller states the state it expects and its
 and the change fails if either has moved on. Taking over an orphaned claim issues a new token, so
 a worker that wakes up late cannot overwrite the outcome (worker fencing).
 
-The in-memory ledger is the Phase 1 harness store (D17). T9 moves it to Postgres with the same
-interface; the unique action ID becomes a primary key and each transition one conditional UPDATE.
+Two implementations share the ``ActionLedger`` interface: the in-memory ledger (the Phase 1
+harness store, D17) and ``PostgresActionLedger`` (``execution.postgres_ledger``), where the unique
+action ID is a primary key and each transition one conditional UPDATE.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Literal
+from typing import Literal, Protocol
 
 from sme_agent_framework.core.models import ProposedAction, ToolResult
 
@@ -61,6 +62,33 @@ class LedgerEntry:
     @property
     def action_id(self) -> str:
         return self.proposal.action_id
+
+
+class ActionLedger(Protocol):
+    """What the executor needs from a ledger. See ``InMemoryActionLedger`` for the semantics."""
+
+    async def get(self, action_id: str) -> LedgerEntry | None: ...
+
+    async def claim(
+        self, p: ProposedAction, digest: str, permit_id: str, now: datetime
+    ) -> tuple[bool, LedgerEntry]: ...
+
+    async def transition(
+        self,
+        action_id: str,
+        *,
+        expected: LedgerState,
+        new: LedgerState,
+        token: int,
+        now: datetime,
+        result: ToolResult | None = None,
+    ) -> LedgerEntry: ...
+
+    async def take_over(self, action_id: str, *, token: int, now: datetime) -> LedgerEntry: ...
+
+    async def mark_audited(self, action_id: str, *, token: int) -> None: ...
+
+    async def in_state(self, state: LedgerState) -> list[LedgerEntry]: ...
 
 
 class InMemoryActionLedger:

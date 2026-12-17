@@ -32,14 +32,14 @@ from typing import Any
 from sme_agent_framework.connectors.catalogue import InvalidArguments, ToolRegistry
 from sme_agent_framework.core.interfaces import AuditSink, Clock, ConfigSource
 from sme_agent_framework.core.models import AuditEntry, ProposedAction, RunContextData
-from sme_agent_framework.gate.authorisation import ApprovalRecord, InMemoryAuthorisationStore
+from sme_agent_framework.gate.authorisation import ApprovalRecord, AuthorisationStore
 from sme_agent_framework.runner.events import (
     ApprovalEvent,
     Approve,
     Decision,
     Decline,
     Edit,
-    InMemoryEventStore,
+    EventStore,
 )
 
 DEFAULT_APPROVAL_TTL = timedelta(hours=4)
@@ -55,8 +55,8 @@ class ApprovalService:
         *,
         registry: ToolRegistry,
         config_source: ConfigSource,
-        store: InMemoryAuthorisationStore,
-        events: InMemoryEventStore,
+        store: AuthorisationStore,
+        events: EventStore,
         audit: AuditSink,
         clock: Clock,
         approval_ttl: timedelta = DEFAULT_APPROVAL_TTL,

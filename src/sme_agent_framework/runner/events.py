@@ -3,13 +3,14 @@
 Phase 1 has no intake service (D2): a test or scenario puts a ``StartEvent`` in the event store and
 calls ``Runner.start(event_id)``; the approval service puts an ``ApprovalEvent`` there and the
 caller passes its ID to ``Runner.resume``. Each event can be taken once, so a replayed approval
-does nothing (E6). Phase 2 replaces this store with the durable inbox / outbox.
+does nothing (E6). ``PostgresEventStore`` (``runner.postgres_events``) keeps the same behaviour
+in Postgres; Phase 2's intake (P2-3) adds the durable inbox / outbox in front of it.
 """
 
 from __future__ import annotations
 
 import asyncio
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -83,6 +84,19 @@ class EventAlreadyProcessed(RuntimeError):
 
 class UnknownEvent(LookupError):
     pass
+
+
+AnyEvent = Annotated[StartEvent | ApprovalEvent, Field(discriminator="kind")]
+
+
+class EventStore(Protocol):
+    """Holds events; each can be taken once. See ``InMemoryEventStore`` for the semantics."""
+
+    async def put(self, event: StartEvent | ApprovalEvent) -> str: ...
+
+    async def take_start(self, event_id: str) -> StartEvent: ...
+
+    async def take_approval(self, event_id: str) -> ApprovalEvent: ...
 
 
 class InMemoryEventStore:

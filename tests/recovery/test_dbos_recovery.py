@@ -8,12 +8,15 @@ recovers the segment, and the matter must complete with one confirmed send, or a
 awaiting reconciliation, and never two sends. "Never two sends" is checked at the vendor: the
 fake Gmail is called once for the reminder, whatever happened.
 
-Needs ``SME_DATABASE_URL``. Each test uses its own schemas for the audit log and DBOS.
+Every test runs twice (``stores``): on the Phase 1 in-memory stores, and on the Phase 2 Postgres
+stores (P2-1), each component under its own database role. The crash is still simulated in one
+process here; the real process kill comes next (DBOS GO condition 1).
+
+Needs ``SME_DATABASE_URL``. Each test uses its own schemas for the audit log, stores and DBOS.
 """
 
 from __future__ import annotations
 
-import copy
 from collections.abc import AsyncIterator, Callable
 from typing import Any, Literal
 
@@ -21,8 +24,18 @@ import psycopg
 import pytest
 from dbos import DBOS
 from psycopg import sql
-from support.durable import AUDIT_WRITER, CrashPlan, CrashPoint, DurableStack, Process, Style
-from support.harness import WORLD, Judge, Script
+from support.durable import (
+    AUDIT_WRITER,
+    SENDS,
+    CrashPlan,
+    CrashPoint,
+    DurableStack,
+    Process,
+    Stores,
+    Style,
+    first_contact_world,
+    model,
+)
 
 from sme_agent_framework.audit.postgres import PostgresAuditSink, read_entries, verify_chain
 from sme_agent_framework.connectors.catalogue import ToolRegistry
@@ -38,29 +51,6 @@ MakeStack = Callable[..., DurableStack]
 pytestmark = [pytest.mark.recovery, pytest.mark.anyio]
 
 STYLES: tuple[Style, ...] = ("agent_loop", "fixed_workflow")
-QUERY = {"intent": "invoice_query", "invoice_id": "INV-2041"}
-FIND = {"invoice_id": "INV-2041"}
-SEND = {
-    "invoice_id": "INV-2041",
-    "to": "accounts@buyer.ie",
-    "subject": "Reminder",
-    "body": "Reminder.",
-}
-SENDS = "gmail.send_reminder"
-
-
-def model(style: Style) -> Script | Judge:
-    """A fresh model client, as a new process would have. Both styles take the same steps."""
-    if style == "fixed_workflow":
-        return Judge(QUERY)
-    return Script(
-        [
-            [("xero.find_invoice", FIND, "find_invoice")],
-            [("xero.list_payments", FIND, "list_payments")],
-            [("gmail.send_reminder", SEND, "send_reminder")],
-            "Reminder sent.",
-        ]
-    )
 
 
 # --- Fixtures ---------------------------------------------------------------------------------
@@ -84,25 +74,42 @@ async def dbos_schema(admin: AsyncConn, schema: str) -> AsyncIterator[str]:
         )
 
 
+@pytest.fixture(params=["memory", "postgres"])
+def stores(request: pytest.FixtureRequest) -> Stores:
+    return request.param  # type: ignore[no-any-return]
+
+
 @pytest.fixture
-def make(
-    registry: ToolRegistry, dsn: str, schema: str, dbos_schema: str, audit: PostgresAuditSink
-) -> MakeStack:
+async def make(
+    registry: ToolRegistry,
+    dsn: str,
+    schema: str,
+    dbos_schema: str,
+    audit: PostgresAuditSink,
+    stores: Stores,
+) -> AsyncIterator[MakeStack]:
+    built: list[DurableStack] = []
+
     def build(style: Style, **kw: Any) -> DurableStack:
-        world = copy.deepcopy(WORLD)
-        world["gmail"]["known_contacts"] = []  # accounts@buyer.ie is a first contact: ask
-        return DurableStack(
+        stack = DurableStack(
             registry=registry,
             style=style,
             database_url=dsn,
             audit_schema=schema,
             dbos_schema=dbos_schema,
             audit=audit,
-            world_data=world,
+            world_data=first_contact_world(),
+            stores=stores,
             **kw,
         )
+        built.append(stack)
+        return stack
 
-    return build
+    try:
+        yield build
+    finally:
+        for stack in built:
+            await stack.close()
 
 
 # --- Driving a matter -------------------------------------------------------------------------

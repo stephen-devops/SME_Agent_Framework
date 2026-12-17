@@ -5,6 +5,7 @@ The executor is the only component that reaches connectors.
 
 from sme_agent_framework.execution.executor import ExecutionRefused, GovernedToolExecutor
 from sme_agent_framework.execution.idempotency import (
+    ActionLedger,
     InMemoryActionLedger,
     LedgerConflict,
     LedgerEntry,
@@ -14,6 +15,7 @@ from sme_agent_framework.execution.rechecks import PHASE1_RECHECKS, Recheck
 
 __all__ = [
     "PHASE1_RECHECKS",
+    "ActionLedger",
     "ExecutionRefused",
     "GovernedToolExecutor",
     "InMemoryActionLedger",

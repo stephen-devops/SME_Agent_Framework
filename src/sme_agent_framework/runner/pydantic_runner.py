@@ -42,9 +42,9 @@ from sme_agent_framework.core.configuration import Configuration
 from sme_agent_framework.core.interfaces import Clock, ConfigSource, Gate, ToolExecutor
 from sme_agent_framework.core.models import RunContextData
 from sme_agent_framework.persistence.state import (
-    InMemoryThreadStateStore,
     PendingCall,
     ThreadCheckpoint,
+    ThreadStateStore,
 )
 from sme_agent_framework.runner.deps import ModelPrice, RunDeps
 from sme_agent_framework.runner.durable import (
@@ -59,7 +59,7 @@ from sme_agent_framework.runner.events import (
     Approve,
     Decline,
     Edit,
-    InMemoryEventStore,
+    EventStore,
 )
 from sme_agent_framework.runner.governance import RunLimitsCapability, SMEGovernanceCapability
 from sme_agent_framework.runner.tools import agent_tools
@@ -129,8 +129,8 @@ class PydanticRunner:
         gate: Gate,
         executor: ToolExecutor,
         config_source: ConfigSource,
-        events: InMemoryEventStore,
-        state: InMemoryThreadStateStore,
+        events: EventStore,
+        state: ThreadStateStore,
         clock: Clock,
         price: ModelPrice,
         durable: Durable = INLINE,

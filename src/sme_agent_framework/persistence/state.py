@@ -7,7 +7,8 @@ cumulative usage for the running limits, and status. Saves are compare-and-swap 
 The conversation is stored as the JSON bytes from Pydantic AI's ``ModelMessagesTypeAdapter`` and
 loaded back through it on resume, so every resume exercises the adapter round trip.
 
-In-memory for the harness (D17). T9 moves it to Postgres behind the same interface.
+Two implementations share the ``CheckpointStore`` interface: in memory for the harness (D17), and
+``PostgresThreadStateStore`` / ``PostgresWorkflowStateStore`` (``persistence.postgres_state``).
 """
 
 from __future__ import annotations
@@ -131,6 +132,18 @@ class _Checkpoint(Protocol):
 
     @property
     def revision(self) -> int: ...
+
+
+class CheckpointStore[C](Protocol):
+    """Load a thread's checkpoint; save it with compare-and-swap on ``revision``."""
+
+    async def get(self, thread_id: str) -> C | None: ...
+
+    async def save(self, checkpoint: C, *, expected_revision: int) -> C: ...
+
+
+ThreadStateStore = CheckpointStore[ThreadCheckpoint]
+WorkflowStateStore = CheckpointStore[WorkflowCheckpoint]
 
 
 class InMemoryCheckpointStore[C: _Checkpoint]:

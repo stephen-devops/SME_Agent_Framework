@@ -53,6 +53,7 @@ pythonpath = ["tests"]  # shared test helpers: tests/support
 markers = [
     "integration: needs Postgres (Docker or a local server)",
     "recovery: DBOS crash-injection experiments (T9)",
+    "kill: real worker processes killed with SIGKILL (DBOS GO condition 1)",
     "real_model: calls a real LLM provider; needs an API key",
 ]
 

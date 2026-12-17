@@ -42,7 +42,7 @@ from sme_agent_framework.core.models import (
     Verdict,
 )
 from sme_agent_framework.gate.authorisation import (
-    InMemoryAuthorisationStore,
+    AuthorisationStore,
     PendingProposal,
     Permit,
     new_permit_id,
@@ -84,7 +84,7 @@ class SMEGate:
         registry: ToolRegistry,
         config_source: ConfigSource,
         facts: FactsProvider,
-        store: InMemoryAuthorisationStore,
+        store: AuthorisationStore,
         audit: AuditSink,
         clock: Clock,
         permit_ttl: timedelta = DEFAULT_PERMIT_TTL,

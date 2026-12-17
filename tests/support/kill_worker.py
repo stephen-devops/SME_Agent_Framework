@@ -1,0 +1,109 @@
+"""A real worker process for the kill -9 tests (DBOS GO condition 1; T10 Section 4.3).
+
+Runs one segment of the E4 matter as a DBOS workflow, on the Postgres stores, the Postgres audit
+log and the durable fake Gmail (``support.vendor``): everything that must survive a crash lives in
+the database, nothing in this process. The test runs it as a subprocess::
+
+    PYTHONPATH=tests python -m support.kill_worker --style agent_loop \\
+        --schema S --dbos-schema D start evt-thread-1 [--crash-at after_send]
+
+With ``--crash-at``, the worker freezes at that point and prints ``SME-CRASH-POINT <point>``;
+the test then kills it with SIGKILL. Running the same command again without ``--crash-at`` is the
+restart: ``DBOS.launch()`` recovers the segment the dead worker left PENDING, and ``run_segment``
+waits for it instead of starting another. On success the worker prints ``SME-SEGMENT-DONE``.
+
+``reconcile <action_id>`` asks the vendor about an UNKNOWN action from a fresh worker and prints
+``SME-RECONCILED <state>`` (the vendor's search may have been down when the segment recovered).
+
+Reads ``SME_DATABASE_URL`` from the environment (or the repository's ``.env``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+from dataclasses import dataclass
+from typing import NoReturn, get_args
+
+from sme_agent_framework.audit.postgres import PostgresAuditSink
+from sme_agent_framework.connectors.catalogue import phase1_registry
+from sme_agent_framework.env import load_local_env
+from sme_agent_framework.worker import run_segment
+from support.durable import (
+    AUDIT_WRITER,
+    CrashPlan,
+    CrashPoint,
+    DurableStack,
+    Style,
+    first_contact_world,
+    model,
+)
+
+READY = "SME-WORKER-READY"
+CRASH = "SME-CRASH-POINT"
+DONE = "SME-SEGMENT-DONE"
+RECONCILED = "SME-RECONCILED"
+
+
+@dataclass
+class KillPlan(CrashPlan):
+    """Freezes at the crash point and says so; the test sends SIGKILL."""
+
+    async def crash(self) -> NoReturn:
+        self.fired = True
+        print(f"{CRASH} {self.point}", flush=True)
+        await asyncio.Event().wait()  # killed here
+        raise AssertionError("unreachable: the worker is killed at the crash point")
+
+
+def parse(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--style", choices=get_args(Style), required=True)
+    parser.add_argument("--schema", required=True, help="schema with the framework's tables")
+    parser.add_argument("--dbos-schema", required=True, help="schema for DBOS's tables")
+    parser.add_argument("--crash-at", choices=get_args(CrashPoint))
+    parser.add_argument("--vendor-cannot-look", action="store_true")
+    parser.add_argument("kind", choices=["start", "resume", "reconcile"])
+    parser.add_argument("event_id", help="the event to run, or the action to reconcile")
+    return parser.parse_args(argv)
+
+
+async def main(args: argparse.Namespace) -> None:
+    dsn = os.environ["SME_DATABASE_URL"]
+    audit = PostgresAuditSink(dsn, schema=args.schema, role=AUDIT_WRITER)
+    stack = DurableStack(
+        registry=phase1_registry(),
+        style=args.style,
+        database_url=dsn,
+        audit_schema=args.schema,
+        dbos_schema=args.dbos_schema,
+        audit=audit,
+        world_data=first_contact_world(),
+        can_look=not args.vendor_cannot_look,
+        stores="postgres",
+        durable_vendor=True,
+    )
+    plan: KillPlan | None = None
+    if args.crash_at:
+        plan = KillPlan(args.crash_at)
+        plan.arm()
+    print(f"{READY} pid={os.getpid()}", flush=True)
+    process = stack.boot(model(args.style), plan)  # DBOS.launch(): recovers PENDING segments
+    try:
+        if args.kind == "reconcile":
+            entry = await process.executor.reconcile(args.event_id)
+            print(f"{RECONCILED} {entry.state}", flush=True)
+        else:
+            run_id = await run_segment(process.segments, args.kind, args.event_id)
+            print(f"{DONE} {run_id}", flush=True)
+    finally:
+        stack.shutdown()
+        await stack.close()
+        await audit.close()
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
+    load_local_env()
+    asyncio.run(main(parse()))

@@ -251,14 +251,29 @@ facts-cache table. Q8 decides the tooling.
   deployment).
 
 **Acceptance:**
-- [ ] Each store passes the same contract tests as its in-memory twin, parametrised over both
-      backends.
-- [ ] Concurrent CAS conflicts raise `RevisionConflict` / `LedgerConflict`, and no lost update
+- [x] Each store passes the same contract tests as its in-memory twin, parametrised over both
+      backends (`tests/integration/test_runtime_stores.py`).
+- [x] Concurrent CAS conflicts raise `RevisionConflict` / `LedgerConflict`, and no lost update
       occurs under parallel writers.
-- [ ] A permit, approval or nonce can be consumed once only under concurrency.
-- [ ] Per-component roles cannot touch other components' tables (negative grant tests).
-- [ ] The full E1–E15 suite still passes on in-memory stores, and also on Postgres stores where
-      relevant.
+- [x] A permit or approval can be consumed once only under concurrency. (Nonces arrive with P2-5.)
+- [x] Per-component roles cannot touch other components' tables (negative grant tests).
+- [x] The full suite still passes on in-memory stores. The E13 crash-recovery matrix also passes
+      on the Postgres stores, each component under its own role
+      (`tests/recovery/test_dbos_recovery.py`, `[postgres-…]` cases).
+
+**Status (17 Dec 2026): stores done.**
+- Code: `persistence/postgres.py` (shared connection, `StoreUnavailable`),
+  `execution/postgres_ledger.py`, `gate/postgres_authorisation.py`,
+  `persistence/postgres_state.py`, `runner/postgres_events.py`; migration
+  `0002_runtime_stores.sql`.
+- Callers (gate, executor, rules, approval service, runners) are typed against the store
+  Protocols (`ActionLedger`, `AuthorisationStore`, `CheckpointStore`, `EventStore`), not the
+  in-memory classes.
+- Still open, and moved to where they are needed:
+  - ledger leases (`claimed_by`, `lease_expires_at`) → P2-2 C4;
+  - store selection in a composition root → the worker entry point in P2-2 C1;
+  - the scheduled clean-up of closed threads' checkpoints → P2-8;
+  - a role for intake to put start events → P2-3.
 
 **Depends on:** P2-0.2 (roles and credentials), Q8. **Unblocks:** P2-2, P2-3, P2-4, P2-5.
 
@@ -273,7 +288,7 @@ Impl. Ch. 13.1, 14.
 `tests/recovery/test_dbos_recovery.py`; `tests/support/durable.py`.
 
 **Implementation:**
-- [ ] **C1 Real process kill.**
+- [x] **C1 Real process kill.** *Met 17 Dec 2026; details below.*
   - Run the worker as a separate OS process using the Postgres stores.
   - Repeat the whole E13 matrix with `kill -9` on the worker:
     - before the model call;
@@ -284,6 +299,25 @@ Impl. Ch. 13.1, 14.
   - Restart the worker and let `DBOS.launch()` recover the workflow.
   - The fake connector must keep its state outside the killed process, for example in a fake
     vendor service or a Postgres-backed fake world. Otherwise "effects" vanish with the process.
+  - **Result.** `tests/recovery/test_kill_recovery.py` (marker `kill`), 17 tests, all passing:
+    - each segment runs in its own worker process (`tests/support/kill_worker.py`) on the
+      Postgres stores, each component under its own role. The fake Gmail records its sent mail in
+      Postgres (`tests/support/vendor.py`);
+    - the worker freezes at the crash point and the test sends SIGKILL (exit code −9 asserted).
+      The same command then runs in a fresh worker, and `run_segment` (`worker.py`) attaches to
+      the workflow `DBOS.launch()` is recovering;
+    - all 11 E13 cases (both styles, four crash points, both segments): one confirmed send at
+      the vendor, a SUCCEEDED ledger entry, both workflows SUCCESS, and an audit trail identical
+      to a run without a crash. A kill between the send and the ledger commit is settled by
+      asking the vendor;
+    - a kill inside the gate step: nothing sent, the owner is asked again (C2 removes this), and
+      a second approval completes with one send;
+    - a kill after the send with the vendor's search down: UNKNOWN, nothing resent; a later
+      `reconcile` from a fresh worker confirms the one send.
+  - **Check that the tests can fail.** With each new worker given an empty in-memory ledger
+    (forgetting the dead worker's claim), the kill cases fail. No second send happened even
+    then: the Postgres permit is single-use, so the retry was refused. That is a second,
+    independent layer of protection.
 - [ ] **C2 Idempotent gate per (action_id, digest).**
   - If the gate has already issued a permit for an approval, return that permit instead of
     judging again and asking the owner a second time.
@@ -322,7 +356,7 @@ signal); gate idempotency; idempotent event and checkpoint steps; a versioning a
 in `deployment/runbook/`.
 
 **Acceptance:**
-- [ ] E13 (real-kill version): every case ends with one confirmed send, or UNKNOWN then
+- [x] E13 (real-kill version): every case ends with one confirmed send, or UNKNOWN then
       reconciled; never two sends; both styles.
 - [ ] A crash inside the gate step does not ask the owner a second time.
 - [ ] A crash after an event is taken, or after a checkpoint is saved, recovers to completion.

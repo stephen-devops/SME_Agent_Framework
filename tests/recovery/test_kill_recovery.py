@@ -1,0 +1,373 @@
+"""E13 with a real process kill (DBOS GO condition 1; T10 Section 4.3).
+
+Phase 1 simulated each crash by cancelling a task inside the test process, with the stores kept
+in memory by the test. Here each segment runs in its own worker process (``support.kill_worker``)
+on the Postgres stores, and the crash is a real one: the worker freezes at the crash point and the
+test sends it SIGKILL (``kill -9``). Nothing in the dead process survives; what the next worker
+finds is only what was committed to Postgres: the ledger, permits and approvals, events,
+checkpoints, the audit log, DBOS's own tables and the vendor's sent mail.
+
+After each kill the same command runs again in a fresh worker. ``DBOS.launch()`` recovers the
+segment, and the matter must end with one confirmed send, or an UNKNOWN send awaiting
+reconciliation, and never two. "Never two" is counted at the vendor: rows in its sent-mail table.
+
+Needs ``SME_DATABASE_URL``. Slow (several worker processes per case), so marked ``kill``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+import sys
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+import psycopg
+import pytest
+from psycopg import sql
+from support.durable import (
+    AUDIT_WRITER,
+    SENDS,
+    CrashPoint,
+    DurableStack,
+    Style,
+    first_contact_world,
+)
+from support.kill_worker import CRASH, DONE, RECONCILED
+from support.vendor import create_sent_mail_table
+
+from sme_agent_framework.audit.postgres import PostgresAuditSink, read_entries, verify_chain
+from sme_agent_framework.connectors.catalogue import ToolRegistry
+from sme_agent_framework.execution.idempotency import LedgerEntry
+from sme_agent_framework.runner.events import Approve
+
+AsyncConn = psycopg.AsyncConnection[tuple[Any, ...]]
+Segment = Literal["start", "resume"]
+
+pytestmark = [pytest.mark.recovery, pytest.mark.kill, pytest.mark.anyio]
+
+REPO = Path(__file__).resolve().parents[2]
+WORKER_TIMEOUT = 120  # seconds, per worker process
+STYLES: tuple[Style, ...] = ("agent_loop", "fixed_workflow")
+
+
+# --- Worker processes -------------------------------------------------------------------------
+
+
+@dataclass
+class Worker:
+    """Runs ``support.kill_worker`` processes against one test's schemas."""
+
+    style: Style
+    schema: str
+    dbos_schema: str
+    logs: Path
+    runs: int = 0
+    kills: int = 0
+
+    async def run(
+        self,
+        kind: Literal["start", "resume", "reconcile"],
+        event_id: str,
+        *,
+        crash_at: CrashPoint | None = None,
+        vendor_cannot_look: bool = False,
+    ) -> list[str]:
+        """Run one worker to completion, or until ``crash_at``, where it is killed with SIGKILL.
+        Returns its stdout lines."""
+        self.runs += 1
+        args = ["--style", self.style, "--schema", self.schema, "--dbos-schema", self.dbos_schema]
+        if crash_at:
+            args += ["--crash-at", crash_at]
+        if vendor_cannot_look:
+            args.append("--vendor-cannot-look")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(
+            p for p in (str(REPO / "tests"), env.get("PYTHONPATH")) if p
+        )
+        env["PYDANTIC_AI_NO_BANNER"] = "1"
+        log = self.logs / f"worker-{self.runs:02d}-{kind}.stderr"
+        with log.open("wb") as stderr:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "support.kill_worker", *args, kind, event_id,
+                cwd=REPO, env=env, stdout=asyncio.subprocess.PIPE, stderr=stderr,
+            )  # fmt: skip
+            lines: list[str] = []
+            killed = False
+            try:
+                async with asyncio.timeout(WORKER_TIMEOUT):
+                    assert proc.stdout is not None
+                    while raw := await proc.stdout.readline():
+                        line = raw.decode().rstrip()
+                        lines.append(line)
+                        if crash_at and line == f"{CRASH} {crash_at}":
+                            os.kill(proc.pid, signal.SIGKILL)  # kill -9
+                            killed = True
+                            break
+                    await proc.wait()
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+                pytest.fail(f"worker timed out\n{self._report(lines, log)}")
+        if crash_at:
+            assert killed, f"the worker never reached {crash_at}\n{self._report(lines, log)}"
+            assert proc.returncode == -signal.SIGKILL, self._report(lines, log)
+            self.kills += 1
+        else:
+            assert proc.returncode == 0, f"worker failed\n{self._report(lines, log)}"
+        return lines
+
+    @staticmethod
+    def _report(lines: list[str], log: Path) -> str:
+        return "stdout:\n" + "\n".join(lines) + "\nstderr (tail):\n" + log.read_text()[-4000:]
+
+
+# --- Fixtures ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def dbos_schema(admin: AsyncConn, schema: str) -> AsyncIterator[str]:
+    name = f"{schema}_dbos"
+    try:
+        yield name
+    finally:
+        await admin.execute(
+            sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(name))
+        )
+
+
+@pytest.fixture
+async def audit(dsn: str, schema: str, admin: AsyncConn) -> AsyncIterator[PostgresAuditSink]:
+    await create_sent_mail_table(admin, schema)  # the durable fake vendor's mailbox
+    async with PostgresAuditSink(dsn, schema=schema, role=AUDIT_WRITER) as sink:
+        yield sink
+
+
+@dataclass
+class Matter:
+    """The test's side of one matter: puts events, plays the owner, inspects the database.
+    It never runs a segment itself; the worker processes do."""
+
+    stack: DurableStack
+    worker: Worker
+
+    async def start_event(self) -> str:
+        return await self.stack.start_event()
+
+    async def approve(self) -> str:
+        return await self.stack.decide(Approve())
+
+    async def status(self) -> str:
+        return await self.stack.status()
+
+    async def sent(self) -> list[str]:
+        assert self.stack.sent_mail is not None
+        return await self.stack.sent_mail.sent(SENDS)
+
+    async def send_entry(self) -> LedgerEntry:
+        entries = [
+            e
+            for state in ("SUCCEEDED", "FAILED", "UNKNOWN", "CLAIMED")
+            for e in await self.stack.ledger.in_state(state)  # type: ignore[arg-type]
+            if e.proposal.tool == SENDS
+        ]
+        assert len(entries) == 1, entries
+        return entries[0]
+
+    async def segment(
+        self, kind: Segment, event_id: str, *, crash_at: CrashPoint | None = None, **kw: Any
+    ) -> None:
+        """Run a segment; if it is to crash, kill the worker there and run it again."""
+        await self.worker.run(kind, event_id, crash_at=crash_at, **kw)
+        if crash_at:
+            lines = await self.worker.run(kind, event_id, **kw)  # the restart
+            assert any(line.startswith(DONE) for line in lines)
+
+
+@pytest.fixture
+async def make(
+    registry: ToolRegistry,
+    dsn: str,
+    schema: str,
+    dbos_schema: str,
+    audit: PostgresAuditSink,
+    tmp_path: Path,
+) -> AsyncIterator[Any]:
+    built: list[DurableStack] = []
+
+    def build(style: Style) -> Matter:
+        stack = DurableStack(
+            registry=registry,
+            style=style,
+            database_url=dsn,
+            audit_schema=schema,
+            dbos_schema=dbos_schema,
+            audit=audit,
+            world_data=first_contact_world(),
+            stores="postgres",
+            durable_vendor=True,
+        )
+        built.append(stack)
+        return Matter(stack, Worker(style, schema, dbos_schema, tmp_path))
+
+    try:
+        yield build
+    finally:
+        for stack in built:
+            await stack.close()
+
+
+async def workflow_statuses(admin: AsyncConn, dbos_schema: str, *ids: str) -> list[str]:
+    cur = await admin.execute(
+        sql.SQL("SELECT status FROM {}.workflow_status WHERE workflow_uuid = ANY(%s)").format(
+            sql.Identifier(dbos_schema)
+        ),
+        (list(ids),),
+    )
+    return [row[0] for row in await cur.fetchall()]
+
+
+async def run_matter(
+    m: Matter, *, crash_at: CrashPoint | None = None, crash_in: Segment = "resume"
+) -> tuple[str, str]:
+    start = await m.start_event()
+    await m.segment("start", start, crash_at=crash_at if crash_in == "start" else None)
+    assert await m.status() == "awaiting_approval"
+    assert await m.sent() == []
+    approval = await m.approve()
+    await m.segment("resume", approval, crash_at=crash_at if crash_in == "resume" else None)
+    return start, approval
+
+
+# --- Tests ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("style", STYLES)
+async def test_matter_completes_across_worker_processes(
+    make: Any, admin: AsyncConn, dbos_schema: str, style: Style
+) -> None:
+    """No crash: each segment in its own process, all state through Postgres."""
+    m = make(style)
+    start, approval = await run_matter(m)
+    assert m.worker.runs == 2 and m.worker.kills == 0
+    assert await m.status() == "completed"
+    entry = await m.send_entry()
+    assert entry.state == "SUCCEEDED"
+    assert await m.sent() == [entry.action_id]
+    assert await workflow_statuses(admin, dbos_schema, start, approval) == ["SUCCESS"] * 2
+    assert (await verify_chain(admin)).ok
+
+
+CASES: list[tuple[Style, CrashPoint, Segment]] = [
+    ("agent_loop", "before_model_call", "start"),
+    ("agent_loop", "before_model_call", "resume"),  # the model call after the send
+    ("agent_loop", "after_gate_decision", "start"),  # the first read's allow
+    ("agent_loop", "after_gate_decision", "resume"),  # the approved send's allow
+    ("agent_loop", "after_send", "resume"),
+    ("agent_loop", "before_ledger_commit", "resume"),
+    ("fixed_workflow", "before_model_call", "start"),  # the judgement
+    ("fixed_workflow", "after_gate_decision", "start"),
+    ("fixed_workflow", "after_gate_decision", "resume"),
+    ("fixed_workflow", "after_send", "resume"),
+    ("fixed_workflow", "before_ledger_commit", "resume"),
+]
+
+
+@pytest.mark.parametrize(
+    ("style", "point", "segment"), CASES, ids=[f"{s}-{p}-{g}" for s, p, g in CASES]
+)
+async def test_e13_kill_9_recovery(
+    make: Any,
+    admin: AsyncConn,
+    dbos_schema: str,
+    style: Style,
+    point: CrashPoint,
+    segment: Segment,
+) -> None:
+    m = make(style)
+    start, approval = await run_matter(m, crash_at=point, crash_in=segment)
+
+    assert m.worker.kills == 1 and m.worker.runs == 3  # two segments, one killed and rerun
+    assert await m.status() == "completed"
+    assert await workflow_statuses(admin, dbos_schema, start, approval) == ["SUCCESS"] * 2
+
+    # One confirmed send, and the vendor sent exactly one message.
+    entry = await m.send_entry()
+    assert entry.state == "SUCCEEDED"
+    assert await m.sent() == [entry.action_id]
+
+    # The audit trail is intact and identical to a run without a crash: one decision before
+    # and one after the approval, one dispatch, one outcome.
+    assert (await verify_chain(admin)).ok
+    trail = await read_entries(admin, action_id=entry.action_id)
+    assert [e.entry.kind for e in trail] == [
+        "decision",
+        "approval",
+        "decision",
+        "dispatch",
+        "outcome",
+    ]
+    outcomes = [e.entry.payload for e in trail if e.entry.kind == "outcome"]
+    assert [o["state"] for o in outcomes] == ["SUCCEEDED"]
+    # Killed between the send and the ledger commit: settled by asking the vendor, not resent.
+    assert outcomes[0]["reconciled"] is (point in {"after_send", "before_ledger_commit"})
+
+
+@pytest.mark.parametrize("style", STYLES)
+async def test_kill_inside_gate_step_asks_the_owner_again(
+    make: Any, admin: AsyncConn, style: Style
+) -> None:
+    """The gate allowed the approved send, spending the approval, and the worker was killed
+    before DBOS recorded the decision. The new worker judges the send again, finds no unused
+    approval and asks: nothing sent, but the owner is asked twice (GO condition 2 fixes this).
+    A second approval then completes the matter with one send."""
+    m = make(style)
+    start = await m.start_event()
+    await m.segment("start", start)
+    first = await m.approve()
+    await m.segment("resume", first, crash_at="inside_gate_step")
+
+    assert await m.status() == "awaiting_approval"
+    assert await m.sent() == []
+    decisions = [
+        e.entry.payload["verdict"]
+        for e in await read_entries(admin)
+        if e.entry.kind == "decision" and e.entry.payload.get("tool") == SENDS
+    ]
+    assert decisions == ["ask", "allow", "ask"]  # the allow is recorded, then asked again
+
+    second = await m.approve()
+    await m.segment("resume", second)
+    assert await m.status() == "completed"
+    entry = await m.send_entry()
+    assert entry.state == "SUCCEEDED" and await m.sent() == [entry.action_id]
+    assert (await verify_chain(admin)).ok
+
+
+@pytest.mark.parametrize("style", STYLES)
+async def test_kill_after_send_with_vendor_search_down_stays_unknown(
+    make: Any, admin: AsyncConn, style: Style
+) -> None:
+    """Killed after the send; the new worker cannot ask the vendor. The matter completes with the
+    send UNKNOWN, awaiting reconciliation, and nothing resent. Later, a fresh worker with the
+    vendor's search back confirms the one send."""
+    m = make(style)
+    start = await m.start_event()
+    await m.segment("start", start)
+    approval = await m.approve()
+    await m.segment("resume", approval, crash_at="after_send", vendor_cannot_look=True)
+
+    assert await m.status() == "completed"
+    entry = await m.send_entry()
+    assert entry.state == "UNKNOWN"
+    assert entry.result is not None and entry.result.data["code"] == "awaiting_reconciliation"
+    assert await m.sent() == [entry.action_id]
+
+    lines = await m.worker.run("reconcile", entry.action_id)
+    assert f"{RECONCILED} SUCCEEDED" in lines
+    assert (await m.send_entry()).state == "SUCCEEDED"
+    assert await m.sent() == [entry.action_id]  # confirmed, not resent
+    assert (await verify_chain(admin)).ok

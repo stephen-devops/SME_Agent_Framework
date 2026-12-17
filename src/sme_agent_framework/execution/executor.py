@@ -47,12 +47,12 @@ from sme_agent_framework.core.interfaces import (
 from sme_agent_framework.core.models import AuditEntry, ProposedAction, ToolResult
 from sme_agent_framework.execution.idempotency import (
     TERMINAL,
-    InMemoryActionLedger,
+    ActionLedger,
     LedgerEntry,
     LedgerState,
 )
 from sme_agent_framework.execution.rechecks import PHASE1_RECHECKS, Recheck
-from sme_agent_framework.gate.authorisation import InMemoryAuthorisationStore, Permit
+from sme_agent_framework.gate.authorisation import AuthorisationStore, Permit
 
 # Codes carried in refusals, denied results and audit payloads.
 NO_PERMIT = "no_permit"
@@ -110,8 +110,8 @@ class GovernedToolExecutor:
         connectors: Mapping[str, Connector],
         config_source: ConfigSource,
         facts: FactsProvider,
-        store: InMemoryAuthorisationStore,
-        ledger: InMemoryActionLedger,
+        store: AuthorisationStore,
+        ledger: ActionLedger,
         audit: AuditSink,
         clock: Clock,
         rechecks: Mapping[str, tuple[Recheck, ...]] = PHASE1_RECHECKS,

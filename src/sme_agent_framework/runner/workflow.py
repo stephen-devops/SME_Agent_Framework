@@ -38,10 +38,10 @@ from sme_agent_framework.core.interfaces import Clock, ConfigSource, Gate, ToolE
 from sme_agent_framework.core.models import RunContextData, ToolResult
 from sme_agent_framework.execution.executor import ExecutionRefused
 from sme_agent_framework.persistence.state import (
-    InMemoryWorkflowStateStore,
     PendingStep,
     StepRecord,
     WorkflowCheckpoint,
+    WorkflowStateStore,
 )
 from sme_agent_framework.runner.deps import ModelPrice
 from sme_agent_framework.runner.durable import (
@@ -58,8 +58,8 @@ from sme_agent_framework.runner.events import (
     Approve,
     Decline,
     Edit,
+    EventStore,
     InboundEmail,
-    InMemoryEventStore,
 )
 from sme_agent_framework.runner.pydantic_runner import RunnerError
 
@@ -125,8 +125,8 @@ class FixedWorkflowRunner:
         gate: Gate,
         executor: ToolExecutor,
         config_source: ConfigSource,
-        events: InMemoryEventStore,
-        state: InMemoryWorkflowStateStore,
+        events: EventStore,
+        state: WorkflowStateStore,
         clock: Clock,
         price: ModelPrice,
         durable: Durable = INLINE,

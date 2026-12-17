@@ -6,11 +6,19 @@ DBOS system tables. ``boot()`` builds a process on top of it: gate, executor, ag
 a launched DBOS. ``crash()`` throws the process away mid-segment; ``boot()`` again is the restart,
 and DBOS recovers the interrupted segment as it launches.
 
-In Phase 1 the ledger, authorisation store, events and checkpoints are the in-memory stores. Here
-they stand in for the framework's Postgres stores: they survive the simulated crash because the
-test keeps them, not because they are durable. Phase 2 needs them in Postgres for a real restart.
+``stores`` chooses the ledger, authorisation store, events and checkpoints:
 
-A crash is simulated in-process. At the chosen point the code blocks; the test then cancels the
+* ``"memory"``: the Phase 1 in-memory stores. They survive the simulated crash only because the
+  test keeps them.
+* ``"postgres"``: the Phase 2 Postgres stores (P2-1), in the test's schema. Each component gets
+  its own store instance under its own database role (migration 0002), as in a deployment
+  (``worker.RuntimeStores``).
+
+``durable_vendor=True`` (Postgres only) records the fake Gmail's sent mail in Postgres
+(``support.vendor``), so a send outlives the process. The kill tests (``support.kill_worker``)
+build this same stack inside a real worker process and kill it with SIGKILL.
+
+Here, a crash is simulated in-process. At the chosen point the code blocks; the test then cancels the
 segment's task. Cancellation unwinds without anything being recorded, so DBOS leaves the workflow
 ``PENDING`` with only the steps that finished before the crash, as it would if the process died.
 """
@@ -33,19 +41,14 @@ from sme_agent_framework.applications.credit_control.workflow import CreditContr
 from sme_agent_framework.approvals.service import ApprovalService
 from sme_agent_framework.audit.postgres import PostgresAuditSink
 from sme_agent_framework.connectors.catalogue import ToolRegistry
-from sme_agent_framework.connectors.fakes import FakeConnector, fake_connectors
+from sme_agent_framework.connectors.fakes import fake_connectors
 from sme_agent_framework.connectors.fakes.facts import FakeFactsProvider
 from sme_agent_framework.connectors.fakes.world import World
 from sme_agent_framework.core.configuration import Configuration
 from sme_agent_framework.core.interfaces import Connector
 from sme_agent_framework.core.models import GateDecision, ProposedAction, ToolResult
 from sme_agent_framework.execution.executor import GovernedToolExecutor
-from sme_agent_framework.execution.idempotency import (
-    InMemoryActionLedger,
-    LedgerEntry,
-    LedgerState,
-)
-from sme_agent_framework.gate.authorisation import InMemoryAuthorisationStore
+from sme_agent_framework.execution.idempotency import ActionLedger, LedgerEntry, LedgerState
 from sme_agent_framework.gate.engine import SMEGate
 from sme_agent_framework.persistence.dbos_adapter import (
     DBOSDurable,
@@ -53,17 +56,16 @@ from sme_agent_framework.persistence.dbos_adapter import (
     dbos_config,
     durability,
 )
-from sme_agent_framework.persistence.state import (
-    InMemoryThreadStateStore,
-    InMemoryWorkflowStateStore,
-)
 from sme_agent_framework.runner.durable import STEP_GATE
-from sme_agent_framework.runner.events import Decision, InMemoryEventStore, StartEvent
+from sme_agent_framework.runner.events import Decision, StartEvent
 from sme_agent_framework.runner.pydantic_runner import PydanticRunner, build_agent
 from sme_agent_framework.runner.workflow import FixedWorkflowRunner, WorkflowAgent
+from sme_agent_framework.worker import RuntimeStores
 from support.harness import MONDAY_10, OWNER, PRICE, WORLD, Judge, Script, configuration, email
+from support.vendor import DurableGmail, SentMailLog
 
 Style = Literal["agent_loop", "fixed_workflow"]
+Stores = Literal["memory", "postgres"]
 # The note's four points, plus one more: inside the gate step, after the gate has decided (and
 # spent the approval) but before DBOS has recorded the decision.
 CrashPoint = Literal[
@@ -74,6 +76,42 @@ CrashPoint = Literal[
     "inside_gate_step",
 ]
 AUDIT_WRITER = "sme_audit_writer"
+
+
+# --- The matter --------------------------------------------------------------------------------
+# E4 in every recovery test: a first-contact reminder for unpaid INV-2041. The first segment ends
+# on ask; the owner approves; the approval event starts a second segment, which sends.
+
+QUERY = {"intent": "invoice_query", "invoice_id": "INV-2041"}
+FIND = {"invoice_id": "INV-2041"}
+SEND = {
+    "invoice_id": "INV-2041",
+    "to": "accounts@buyer.ie",
+    "subject": "Reminder",
+    "body": "Reminder.",
+}
+SENDS = "gmail.send_reminder"
+
+
+def model(style: Style) -> Script | Judge:
+    """A fresh model client, as a new process would have. Both styles take the same steps."""
+    if style == "fixed_workflow":
+        return Judge(QUERY)
+    return Script(
+        [
+            [("xero.find_invoice", FIND, "find_invoice")],
+            [("xero.list_payments", FIND, "list_payments")],
+            [("gmail.send_reminder", SEND, "send_reminder")],
+            "Reminder sent.",
+        ]
+    )
+
+
+def first_contact_world() -> dict[str, Any]:
+    """The note's world with no known contacts: accounts@buyer.ie is a first contact, so ask."""
+    world = copy.deepcopy(WORLD)
+    world["gmail"]["known_contacts"] = []
+    return world
 
 
 # --- Crash injection --------------------------------------------------------------------------
@@ -144,7 +182,7 @@ class CrashingVendor:
     """The fake Gmail connector, crashing after a send has taken effect. ``can_look=False`` makes
     the vendor's search unavailable, so a reconciliation cannot settle the outcome."""
 
-    def __init__(self, inner: FakeConnector, plan: CrashPlan | None, *, can_look: bool = True):
+    def __init__(self, inner: Any, plan: CrashPlan | None, *, can_look: bool = True):
         self.name = inner.name
         self._inner = inner
         self._plan = plan
@@ -163,10 +201,16 @@ class CrashingVendor:
         return found
 
 
-class CrashableLedger(InMemoryActionLedger):
-    """The ledger, crashing just before a dispatched action's outcome is committed."""
+class CrashableLedger:
+    """A ledger (either backend), crashing just before a dispatched action's outcome is
+    committed. Everything else passes straight through."""
 
-    plan: CrashPlan | None = None
+    def __init__(self, inner: ActionLedger):
+        self.inner = inner
+        self.plan: CrashPlan | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
 
     async def transition(
         self,
@@ -185,7 +229,7 @@ class CrashableLedger(InMemoryActionLedger):
             and self.plan.due("before_ledger_commit")
         ):
             await self.plan.crash()
-        return await super().transition(
+        return await self.inner.transition(
             action_id, expected=expected, new=new, token=token, now=now, result=result
         )
 
@@ -222,26 +266,49 @@ class DurableStack:
     world_data: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(WORLD))
     now: datetime = MONDAY_10
     can_look: bool = True  # whether the vendor's search works during reconciliation
-    store: InMemoryAuthorisationStore = field(default_factory=InMemoryAuthorisationStore)
-    ledger: CrashableLedger = field(default_factory=CrashableLedger)
-    events: InMemoryEventStore = field(default_factory=InMemoryEventStore)
-    state: InMemoryThreadStateStore = field(default_factory=InMemoryThreadStateStore)
-    wf_state: InMemoryWorkflowStateStore = field(default_factory=InMemoryWorkflowStateStore)
+    stores: Stores = "memory"
+    durable_vendor: bool = False
     boots: int = 0
 
     def __post_init__(self) -> None:
+        if self.stores == "memory":
+            self.runtime = RuntimeStores.in_memory()
+        else:
+            self.runtime = RuntimeStores.postgres(self.database_url, schema=self.audit_schema)
+        r = self.runtime
+        self.gate_store = r.gate
+        self.executor_store = r.executor
+        self.approvals_store = r.approvals
+        self.ledger = CrashableLedger(r.ledger)
+        self.intake_events = r.intake_events
+        self.approval_events = r.approval_events
+        self.events = r.events
+        self.state = r.state
+        self.wf_state = r.wf_state
         self.config: Configuration = configuration(self.registry, style=self.style)
         self.world = World.from_scenario(copy.deepcopy(self.world_data))
         self.facts = FakeFactsProvider(self.world)
         self.vendor = fake_connectors(self.world, lambda: self.now)  # outlives every process
+        self.sent_mail: SentMailLog | None = None
+        self.gmail: Any = self.vendor["gmail"]
+        if self.durable_vendor:
+            if self.stores != "postgres":
+                raise ValueError("durable_vendor needs the Postgres stores")
+            self.sent_mail = SentMailLog(self.database_url, schema=self.audit_schema)
+            self.gmail = DurableGmail(self.vendor["gmail"], self.sent_mail)  # type: ignore[arg-type]
         self.approvals = ApprovalService(
             registry=self.registry,
             config_source=self.config_for,
-            store=self.store,
-            events=self.events,
+            store=self.approvals_store,
+            events=self.approval_events,
             audit=self.audit,
             clock=lambda: self.now,
         )
+
+    async def close(self) -> None:
+        await self.runtime.close()
+        if self.sent_mail is not None:
+            await self.sent_mail.close()
 
     def config_for(self, agent_id: str) -> Configuration | None:
         return self.config if agent_id == "credit_control" else None
@@ -256,17 +323,20 @@ class DurableStack:
         self.boots += 1
         self.ledger.plan = plan
         connectors: dict[str, Connector] = dict(self.vendor)
-        connectors["gmail"] = CrashingVendor(self.vendor["gmail"], plan, can_look=self.can_look)
+        connectors["gmail"] = CrashingVendor(self.gmail, plan, can_look=self.can_look)
         common: dict[str, Any] = {
             "registry": self.registry,
             "config_source": self.config_for,
-            "store": self.store,
             "audit": self.audit,
             "clock": lambda: self.now,
         }
-        gate = CrashingGate(SMEGate(**common, facts=self.facts), plan)
+        gate = CrashingGate(SMEGate(**common, store=self.gate_store, facts=self.facts), plan)
         executor = GovernedToolExecutor(
-            **common, facts=self.facts, connectors=connectors, ledger=self.ledger
+            **common,
+            store=self.executor_store,
+            facts=self.facts,
+            connectors=connectors,
+            ledger=self.ledger,
         )
         shared: dict[str, Any] = {
             "registry": self.registry,
@@ -330,7 +400,7 @@ class DurableStack:
     # Events
 
     async def start_event(self, thread: str = "thread-1") -> str:
-        return await self.events.put(
+        return await self.intake_events.put(
             StartEvent(
                 event_id=f"evt-{thread}",
                 thread_id=thread,

@@ -9,8 +9,8 @@
   approval service (T7) writes it; the gate consumes it when it re-evaluates the proposal.
 * A **turn slot** holds the one change-making action allowed per turn (D9).
 
-This in-memory store serves Phase 1 unit tests and the in-memory harness. A Postgres store is
-needed for the DBOS experiment (T9).
+Two implementations share the ``AuthorisationStore`` interface: the in-memory store (unit tests
+and the in-memory harness) and ``PostgresAuthorisationStore`` (``gate.postgres_authorisation``).
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import secrets
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Protocol
 
 from sme_agent_framework.core.models import ProposedAction, Risk
 
@@ -68,6 +69,41 @@ class ApprovalRecord:
 def new_permit_id() -> str:
     """Opaque, unguessable permit identifier."""
     return "permit_" + secrets.token_urlsafe(24)
+
+
+class AuthorisationStore(Protocol):
+    """What the gate, executor, rules and approval service need. See the in-memory store."""
+
+    async def save_permit(self, permit: Permit) -> None: ...
+
+    async def get_permit(self, permit_id: str) -> Permit | None: ...
+
+    async def consume_permit(self, permit_id: str) -> bool: ...
+
+    async def count_permits(
+        self,
+        thread_id: str,
+        *,
+        tools: Iterable[str] = (),
+        risks: Iterable[str] = (),
+        exclude_action_id: str | None = None,
+    ) -> int: ...
+
+    async def save_pending(self, pending: PendingProposal) -> None: ...
+
+    async def get_pending(self, action_id: str) -> PendingProposal | None: ...
+
+    async def clear_pending(self, action_id: str) -> None: ...
+
+    async def save_approval(self, approval: ApprovalRecord) -> None: ...
+
+    async def consume_approval(
+        self, action_id: str, digest: str, now: datetime
+    ) -> ApprovalRecord | None: ...
+
+    async def release_approval(self, approval_id: str) -> None: ...
+
+    async def claim_turn_slot(self, run_id: str, turn: int, action_id: str) -> str: ...
 
 
 class InMemoryAuthorisationStore:
