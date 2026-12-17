@@ -26,3 +26,4 @@ htmlcov/
 # Other
 docs/evidence
 deployment/*.yaml*
+SME_Agent_Framework_Overview.txt
