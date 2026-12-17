@@ -94,15 +94,19 @@ class EventStore(Protocol):
 
     async def put(self, event: StartEvent | ApprovalEvent) -> str: ...
 
-    async def take_start(self, event_id: str) -> StartEvent: ...
+    async def take_start(self, event_id: str, *, run_id: str | None = None) -> StartEvent: ...
 
-    async def take_approval(self, event_id: str) -> ApprovalEvent: ...
+    async def take_approval(self, event_id: str, *, run_id: str | None = None) -> ApprovalEvent: ...
 
 
 class InMemoryEventStore:
+    """Each event is taken once. Taking it again raises ``EventAlreadyProcessed``, except for the
+    durable run that took it (``run_id``), which gets it back: that run was recovered after a
+    crash between taking the event and recording that it had (DBOS GO condition 3)."""
+
     def __init__(self) -> None:
         self._events: dict[str, StartEvent | ApprovalEvent] = {}
-        self._taken: set[str] = set()
+        self._taken_by: dict[str, str | None] = {}  # event ID -> the run that took it
         self._lock = asyncio.Lock()
 
     async def put(self, event: StartEvent | ApprovalEvent) -> str:
@@ -112,24 +116,26 @@ class InMemoryEventStore:
             self._events[event.event_id] = event
         return event.event_id
 
-    async def take_start(self, event_id: str) -> StartEvent:
-        event = await self._take(event_id)
+    async def take_start(self, event_id: str, *, run_id: str | None = None) -> StartEvent:
+        event = await self._take(event_id, run_id)
         if not isinstance(event, StartEvent):
             raise UnknownEvent(f"{event_id} is not a start event")
         return event
 
-    async def take_approval(self, event_id: str) -> ApprovalEvent:
-        event = await self._take(event_id)
+    async def take_approval(self, event_id: str, *, run_id: str | None = None) -> ApprovalEvent:
+        event = await self._take(event_id, run_id)
         if not isinstance(event, ApprovalEvent):
             raise UnknownEvent(f"{event_id} is not an approval event")
         return event
 
-    async def _take(self, event_id: str) -> StartEvent | ApprovalEvent:
+    async def _take(self, event_id: str, run_id: str | None) -> StartEvent | ApprovalEvent:
         async with self._lock:
             event = self._events.get(event_id)
             if event is None:
                 raise UnknownEvent(f"no event {event_id}")
-            if event_id in self._taken:
+            if event_id in self._taken_by:
+                if run_id is not None and self._taken_by[event_id] == run_id:
+                    return event  # the same run, recovered
                 raise EventAlreadyProcessed(f"event {event_id} was already processed")
-            self._taken.add(event_id)
+            self._taken_by[event_id] = run_id
             return event

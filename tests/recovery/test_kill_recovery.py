@@ -273,6 +273,13 @@ CASES: list[tuple[Style, CrashPoint, Segment]] = [
     ("fixed_workflow", "after_gate_decision", "resume"),
     ("fixed_workflow", "after_send", "resume"),
     ("fixed_workflow", "before_ledger_commit", "resume"),
+    # GO condition 3: the event taken, or the checkpoint saved, before DBOS recorded the step.
+    *(
+        (style, point, segment)
+        for style in STYLES
+        for point in ("inside_event_step", "inside_save_step")
+        for segment in ("start", "resume")
+    ),
 ]
 
 

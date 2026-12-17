@@ -133,17 +133,33 @@ class _Checkpoint(Protocol):
     @property
     def revision(self) -> int: ...
 
+    @property
+    def run_id(self) -> str: ...
+
 
 class CheckpointStore[C](Protocol):
     """Load a thread's checkpoint; save it with compare-and-swap on ``revision``."""
 
     async def get(self, thread_id: str) -> C | None: ...
 
-    async def save(self, checkpoint: C, *, expected_revision: int) -> C: ...
+    async def save(
+        self, checkpoint: C, *, expected_revision: int, run_id: str | None = None
+    ) -> C: ...
 
 
 ThreadStateStore = CheckpointStore[ThreadCheckpoint]
 WorkflowStateStore = CheckpointStore[WorkflowCheckpoint]
+
+
+def already_saved(current: _Checkpoint | None, expected_revision: int, run_id: str | None) -> bool:
+    """Whether ``current`` is the save ``run_id`` made at ``expected_revision``: the next
+    revision, written by the same run. Any later save, or one by another run, is a conflict."""
+    return (
+        run_id is not None
+        and current is not None
+        and current.revision == expected_revision + 1
+        and current.run_id == run_id
+    )
 
 
 class InMemoryCheckpointStore[C: _Checkpoint]:
@@ -154,10 +170,17 @@ class InMemoryCheckpointStore[C: _Checkpoint]:
     async def get(self, thread_id: str) -> C | None:
         return self._checkpoints.get(thread_id)
 
-    async def save(self, checkpoint: C, *, expected_revision: int) -> C:
-        """Store ``checkpoint`` if the stored revision is still ``expected_revision`` (0 = new)."""
+    async def save(self, checkpoint: C, *, expected_revision: int, run_id: str | None = None) -> C:
+        """Store ``checkpoint`` if the stored revision is still ``expected_revision`` (0 = new).
+
+        ``run_id`` is the durable run saving it. If that run already made this save, the stored
+        checkpoint is returned instead of a conflict: the run was recovered after a crash between
+        saving and recording that it had (DBOS GO condition 3)."""
         async with self._lock:
             current = self._checkpoints.get(checkpoint.thread_id)
+            if already_saved(current, expected_revision, run_id):
+                assert current is not None
+                return current
             current_revision = current.revision if current else 0
             if current_revision != expected_revision:
                 raise RevisionConflict(

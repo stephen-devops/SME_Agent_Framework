@@ -8,7 +8,8 @@ that are compare-and-swap on ``revision``:
 * an existing one is ``UPDATE … WHERE revision = expected``.
 
 Either way, if another writer got there first, nothing is written and ``RevisionConflict`` is
-raised. The checkpoint dataclasses are converted to and from JSON with Pydantic's ``TypeAdapter``:
+raised, unless that writer was the same durable run making the same save before a crash (DBOS GO
+condition 3); it gets the stored checkpoint back. The checkpoint dataclasses are converted to and from JSON with Pydantic's ``TypeAdapter``:
 ``Decimal`` becomes a string, the conversation bytes (UTF-8 JSON from ``ModelMessagesTypeAdapter``)
 a string, and tuples lists, all restored exactly on load.
 
@@ -28,6 +29,7 @@ from sme_agent_framework.persistence.state import (
     RevisionConflict,
     ThreadCheckpoint,
     WorkflowCheckpoint,
+    already_saved,
 )
 
 CheckpointKind = Literal["agent_loop", "fixed_workflow"]
@@ -51,8 +53,9 @@ class PostgresCheckpointStore[C: (ThreadCheckpoint, WorkflowCheckpoint)](Postgre
 
         return await self._run(fn)
 
-    async def save(self, checkpoint: C, *, expected_revision: int) -> C:
-        """Store ``checkpoint`` if the stored revision is still ``expected_revision`` (0 = new)."""
+    async def save(self, checkpoint: C, *, expected_revision: int, run_id: str | None = None) -> C:
+        """Store ``checkpoint`` if the stored revision is still ``expected_revision`` (0 = new).
+        As in memory, the run that already made this save gets the stored checkpoint back."""
         saved: C = replace(checkpoint, revision=expected_revision + 1)
         data: dict[str, Any] = self._adapter.dump_python(saved, mode="json")
 
@@ -74,13 +77,17 @@ class PostgresCheckpointStore[C: (ThreadCheckpoint, WorkflowCheckpoint)](Postgre
             if await cur.fetchone() is not None:
                 return saved
             cur = await conn.execute(
-                "SELECT revision FROM checkpoint WHERE kind = %s AND thread_id = %s",
+                "SELECT data FROM checkpoint WHERE kind = %s AND thread_id = %s",
                 (self.kind, saved.thread_id),
             )
             row = await cur.fetchone()
-            current = row[0] if row is not None else 0
+            current = self._adapter.validate_python(row[0]) if row is not None else None
+            if already_saved(current, expected_revision, run_id):
+                assert current is not None
+                return current
             raise RevisionConflict(
-                f"thread {saved.thread_id} is at revision {current}, not {expected_revision}"
+                f"thread {saved.thread_id} is at revision "
+                f"{current.revision if current else 0}, not {expected_revision}"
             )
 
         return await self._run(fn)

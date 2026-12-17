@@ -34,6 +34,11 @@ SegmentKind = Literal["start", "resume"]
 class DBOSDurable:
     """``Durable`` on DBOS: inside a workflow, each step is a recorded DBOS step."""
 
+    @property
+    def run_id(self) -> str | None:
+        """The workflow ID (the event's ID), the same when DBOS recovers the workflow."""
+        return DBOS.workflow_id
+
     async def step[T](self, name: str, fn: Callable[[], Awaitable[T]]) -> T:
         if DBOS.workflow_id is None or DBOS.step_id is not None:
             # Outside a workflow, or already inside a step (steps do not nest): just run it.

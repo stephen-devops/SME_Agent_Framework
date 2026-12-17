@@ -57,7 +57,7 @@ from sme_agent_framework.persistence.dbos_adapter import (
     dbos_config,
     durability,
 )
-from sme_agent_framework.runner.durable import STEP_GATE
+from sme_agent_framework.runner.durable import STEP_EVENT, STEP_GATE, STEP_SAVE
 from sme_agent_framework.runner.events import Decision, StartEvent
 from sme_agent_framework.runner.pydantic_runner import PydanticRunner, build_agent
 from sme_agent_framework.runner.workflow import FixedWorkflowRunner, WorkflowAgent
@@ -79,6 +79,10 @@ CrashPoint = Literal[
     # decision not yet audited; the decision audited but the permit not yet saved.
     "after_approval_spent",
     "before_permit_saved",
+    # Inside the runner's own steps (DBOS GO condition 3): the event taken, or the checkpoint
+    # saved, but the step not yet recorded by DBOS.
+    "inside_event_step",
+    "inside_save_step",
 ]
 AUDIT_WRITER = "sme_audit_writer"
 
@@ -145,15 +149,36 @@ class CrashPlan:
         raise AssertionError("unreachable: the crashed task is cancelled")
 
 
+# Steps that crash once their work is done, before DBOS records them (GO condition 3).
+INSIDE_STEP: dict[str, CrashPoint] = {
+    STEP_EVENT: "inside_event_step",
+    STEP_SAVE: "inside_save_step",
+}
+
+
 class CrashingDurable:
-    """``DBOSDurable`` that crashes just after a gate step allowing an action is recorded."""
+    """``DBOSDurable`` that crashes just after a gate step allowing an action is recorded, or
+    inside an event or checkpoint step, after the store has done the work but before DBOS records
+    the step."""
 
     def __init__(self, plan: CrashPlan | None):
         self._inner = DBOSDurable()
         self._plan = plan
 
+    @property
+    def run_id(self) -> str | None:
+        return self._inner.run_id
+
     async def step[T](self, name: str, fn: Callable[[], Awaitable[T]]) -> T:
-        result = await self._inner.step(name, fn)
+        plan, point = self._plan, INSIDE_STEP.get(name)
+
+        async def run() -> T:
+            result = await fn()
+            if plan is not None and point is not None and plan.due(point):
+                await plan.crash()
+            return result
+
+        result = await self._inner.step(name, run)
         if (
             self._plan is not None
             and name == STEP_GATE

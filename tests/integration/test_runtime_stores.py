@@ -572,6 +572,38 @@ class TestCheckpoints:
         assert all(isinstance(r, RevisionConflict) for r in results if r not in winners)
         assert await make().get("thread-1") == winners[0]
 
+    async def test_the_same_run_saving_again_gets_its_save_back(self, backend: Backend) -> None:
+        """GO condition 3: a run recovered after saving, before DBOS recorded the save."""
+        store = thread_stores(backend)()
+        first = await store.save(thread_checkpoint(), expected_revision=0, run_id="run-1")
+        again = await store.save(thread_checkpoint(), expected_revision=0, run_id="run-1")
+        assert again == first and await store.get("thread-1") == first
+
+        second = await store.save(
+            replace(first, status="completed"), expected_revision=1, run_id="run-1"
+        )
+        assert second.revision == 2
+        assert (
+            await store.save(
+                replace(first, status="completed"), expected_revision=1, run_id="run-1"
+            )
+            == second
+        )
+
+    async def test_only_the_same_run_and_the_next_revision_count(self, backend: Backend) -> None:
+        store = workflow_stores(backend)()
+        first = await store.save(workflow_checkpoint(), expected_revision=0, run_id="run-1")
+        with pytest.raises(RevisionConflict):  # not a durable run: never re-done
+            await store.save(workflow_checkpoint(), expected_revision=0)
+        with pytest.raises(RevisionConflict):  # another run
+            await store.save(workflow_checkpoint(), expected_revision=0, run_id="run-2")
+        await store.save(
+            replace(first, run_id="run-2", status="completed"), expected_revision=1, run_id="run-2"
+        )
+        with pytest.raises(RevisionConflict):  # run-1's save was since built on by run-2
+            await store.save(workflow_checkpoint(), expected_revision=0, run_id="run-1")
+        assert (await store.get("thread-1")).run_id == "run-2"  # type: ignore[union-attr]
+
     async def test_the_two_kinds_are_separate(self, backend: Backend) -> None:
         await thread_stores(backend)().save(thread_checkpoint(), expected_revision=0)
         assert await workflow_stores(backend)().get("thread-1") is None
@@ -615,6 +647,25 @@ class TestEvents:
             await events.take_start("evt-1")
         with pytest.raises(EventAlreadyProcessed):
             await events.take_approval("evt-2")
+
+    async def test_the_run_that_took_an_event_gets_it_back(self, backend: Backend) -> None:
+        """GO condition 3: a run recovered after taking its event, before DBOS recorded it."""
+        events = event_stores(backend)()
+        await events.put(start_event())
+        await events.put(approval_event())
+        assert await events.take_start("evt-1", run_id="evt-1") == start_event()
+        assert await events.take_start("evt-1", run_id="evt-1") == start_event()
+        assert await event_stores(backend)().take_start("evt-1", run_id="evt-1") == start_event()
+        with pytest.raises(EventAlreadyProcessed):  # another run
+            await events.take_start("evt-1", run_id="evt-9")
+        with pytest.raises(EventAlreadyProcessed):  # not a durable run (E6)
+            await events.take_start("evt-1")
+        with pytest.raises(UnknownEvent):  # still checked for its kind
+            await events.take_approval("evt-1", run_id="evt-1")
+
+        await events.take_approval("evt-2")  # taken outside a durable run
+        with pytest.raises(EventAlreadyProcessed):  # so no run can claim it took it
+            await events.take_approval("evt-2", run_id="evt-2")
 
     async def test_unknown_duplicate_and_wrong_kind(self, backend: Backend) -> None:
         events = event_stores(backend)()
@@ -665,8 +716,12 @@ class TestPostgresRoles:
             await gate.save_pending(PendingProposal(proposal(), "d1", "asked again", (), NOW))
             await approval_events.put(approval_event())
             # The runner takes the event and checkpoints.
-            await runner_events.take_approval("evt-2")
-            await state.save(thread_checkpoint(), expected_revision=0)
+            await runner_events.take_approval("evt-2", run_id="evt-2")
+            await runner_events.take_approval("evt-2", run_id="evt-2")  # recovered (taken_by)
+            saved = await state.save(thread_checkpoint(), expected_revision=0)
+            assert (
+                await state.save(thread_checkpoint(), expected_revision=0, run_id="run-1") == saved
+            )
             # The gate spends the approval and issues a permit; the executor spends it.
             spent = await gate.consume_approval("run-1:c1", "d1", NOW, permit_id="permit_1")
             assert spent is not None

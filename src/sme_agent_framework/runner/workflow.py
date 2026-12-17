@@ -146,7 +146,10 @@ class FixedWorkflowRunner:
     # Start ---------------------------------------------------------------------------------
 
     async def start(self, event_id: str) -> str:
-        event = await self._durable.step(STEP_EVENT, lambda: self._events.take_start(event_id))
+        taker = self._durable.run_id  # the same run, if recovered, gets the event back
+        event = await self._durable.step(
+            STEP_EVENT, lambda: self._events.take_start(event_id, run_id=taker)
+        )
         if event.email is None:
             raise RunnerError(f"event {event_id} carries no email for a fixed workflow")
         wf = self._workflows.get(event.agent_id)
@@ -211,8 +214,9 @@ class FixedWorkflowRunner:
     # Resume --------------------------------------------------------------------------------
 
     async def resume(self, approval_event_id: str) -> str:
+        taker = self._durable.run_id
         event = await self._durable.step(
-            STEP_EVENT, lambda: self._events.take_approval(approval_event_id)
+            STEP_EVENT, lambda: self._events.take_approval(approval_event_id, run_id=taker)
         )
         existing = await self._load(event.thread_id)
         if existing is None or existing.status != "awaiting_approval" or existing.pending is None:
@@ -380,9 +384,15 @@ class FixedWorkflowRunner:
         return await self._durable.step(STEP_CONFIG, read)
 
     async def _save(self, checkpoint: WorkflowCheckpoint, revision: int) -> WorkflowCheckpoint:
+        """Recorded; if this run is recovered after the save but before it was recorded, the
+        store recognises the run's own save and returns it (DBOS GO condition 3)."""
+        run_id = self._durable.run_id
+
         async def save() -> WorkflowCheckpoint:
             return await self._state.save(
-                replace(checkpoint, updated_at=self._clock()), expected_revision=revision
+                replace(checkpoint, updated_at=self._clock()),
+                expected_revision=revision,
+                run_id=run_id,
             )
 
         return await self._durable.step(STEP_SAVE, save)

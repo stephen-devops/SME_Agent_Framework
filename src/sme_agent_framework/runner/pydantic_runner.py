@@ -150,7 +150,10 @@ class PydanticRunner:
 
     async def start(self, event_id: str) -> str:
         """Run a new segment for a start event. Returns the segment's run ID."""
-        event = await self._durable.step(STEP_EVENT, lambda: self._events.take_start(event_id))
+        taker = self._durable.run_id  # the same run, if recovered, gets the event back
+        event = await self._durable.step(
+            STEP_EVENT, lambda: self._events.take_start(event_id, run_id=taker)
+        )
         existing = await self._load(event.thread_id)
         if existing is not None:
             if existing.status == "awaiting_approval":
@@ -194,8 +197,9 @@ class PydanticRunner:
 
     async def resume(self, approval_event_id: str) -> str:
         """Run the next segment with the owner's decision. Returns the segment's run ID."""
+        taker = self._durable.run_id
         event = await self._durable.step(
-            STEP_EVENT, lambda: self._events.take_approval(approval_event_id)
+            STEP_EVENT, lambda: self._events.take_approval(approval_event_id, run_id=taker)
         )
         existing = await self._load(event.thread_id)
         if existing is None or existing.status != "awaiting_approval":
@@ -362,9 +366,15 @@ class PydanticRunner:
         return config
 
     async def _save(self, checkpoint: ThreadCheckpoint, revision: int) -> ThreadCheckpoint:
+        """Recorded; if this run is recovered after the save but before it was recorded, the
+        store recognises the run's own save and returns it (DBOS GO condition 3)."""
+        run_id = self._durable.run_id
+
         async def save() -> ThreadCheckpoint:
             return await self._state.save(
-                replace(checkpoint, updated_at=self._clock()), expected_revision=revision
+                replace(checkpoint, updated_at=self._clock()),
+                expected_revision=revision,
+                run_id=run_id,
             )
 
         return await self._durable.step(STEP_SAVE, save)

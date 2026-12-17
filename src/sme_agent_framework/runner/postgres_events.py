@@ -2,7 +2,9 @@
 
 Same behaviour as ``InMemoryEventStore``, in the ``event`` table (migration 0002). An event is
 taken with one ``UPDATE … WHERE taken_at IS NULL``, so it is taken once even across processes,
-and a replayed approval does nothing (E6).
+and a replayed approval does nothing (E6). The UPDATE also records the durable run that took it
+(``taken_by``, migration 0004): that run, recovered after a crash, gets the event back (DBOS GO
+condition 3).
 
 Putting events: the approval service (``sme_approvals``) and, in Phase 2, intake (P2-3). Taking
 them: the runner (``sme_runner``).
@@ -45,31 +47,36 @@ class PostgresEventStore(PostgresStore):
 
         return await self._run(fn)
 
-    async def take_start(self, event_id: str) -> StartEvent:
-        event = await self._take(event_id)
+    async def take_start(self, event_id: str, *, run_id: str | None = None) -> StartEvent:
+        event = await self._take(event_id, run_id)
         if not isinstance(event, StartEvent):
             raise UnknownEvent(f"{event_id} is not a start event")
         return event
 
-    async def take_approval(self, event_id: str) -> ApprovalEvent:
-        event = await self._take(event_id)
+    async def take_approval(self, event_id: str, *, run_id: str | None = None) -> ApprovalEvent:
+        event = await self._take(event_id, run_id)
         if not isinstance(event, ApprovalEvent):
             raise UnknownEvent(f"{event_id} is not an approval event")
         return event
 
-    async def _take(self, event_id: str) -> StartEvent | ApprovalEvent:
+    async def _take(self, event_id: str, run_id: str | None) -> StartEvent | ApprovalEvent:
         async def fn(conn: AsyncConn) -> StartEvent | ApprovalEvent:
             cur = await conn.execute(
-                "UPDATE event SET taken_at = now()"
+                "UPDATE event SET taken_at = now(), taken_by = %s"
                 " WHERE event_id = %s AND taken_at IS NULL RETURNING body",
-                (event_id,),
+                (run_id, event_id),
             )
             row = await cur.fetchone()
             if row is not None:
                 return _EVENT.validate_python(row[0])
-            cur = await conn.execute("SELECT 1 FROM event WHERE event_id = %s", (event_id,))
-            if await cur.fetchone() is None:
+            cur = await conn.execute(
+                "SELECT body, taken_by FROM event WHERE event_id = %s", (event_id,)
+            )
+            taken = await cur.fetchone()
+            if taken is None:
                 raise UnknownEvent(f"no event {event_id}")
+            if run_id is not None and taken[1] == run_id:
+                return _EVENT.validate_python(taken[0])  # the same run, recovered
             raise EventAlreadyProcessed(f"event {event_id} was already processed")
 
         return await self._run(fn)

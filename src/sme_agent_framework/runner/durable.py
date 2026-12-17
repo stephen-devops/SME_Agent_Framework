@@ -35,13 +35,23 @@ STEP_EXECUTE: Final = "sme.execute"
 
 
 class Durable(Protocol):
+    @property
+    def run_id(self) -> str | None:
+        """The durable run this code is part of, if any: the same ID again when the run is
+        recovered after a crash. ``None`` outside a durable run, where nothing is ever re-run."""
+        ...
+
     async def step[T](self, name: str, fn: Callable[[], Awaitable[T]]) -> T:
         """Run ``fn`` once and return its result; recorded under ``name`` when durable."""
         ...
 
 
 class Inline:
-    """No durable engine: every step just runs."""
+    """No durable engine: every step just runs, and nothing is ever re-run."""
+
+    @property
+    def run_id(self) -> str | None:
+        return None
 
     async def step[T](self, name: str, fn: Callable[[], Awaitable[T]]) -> T:
         return await fn()

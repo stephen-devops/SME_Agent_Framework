@@ -354,11 +354,37 @@ Impl. Ch. 13.1, 14.
     chain verifies.
   - **Check that the tests can fail.** With the grant lookup removed from the gate, all 18 crash
     cases fail.
-- [ ] **C3 Idempotent event read and checkpoint save per run ID.**
+- [x] **C3 Idempotent event read and checkpoint save per run ID.**
   - Re-taking an already-taken event for the same run returns it instead of raising
     `EventAlreadyProcessed`.
   - Re-saving the same checkpoint revision for the same run is a no-op.
   - Covers the two unexercised windows in T10 §4.3.
+  - **Result.** Both windows were first shown to fail as T10 predicted: a recovered segment
+    stopped with `EventAlreadyProcessed`, or with `RevisionConflict`. Then:
+    - the durable seam reports the run it is part of: `Durable.run_id` is the DBOS workflow ID
+      (the event's ID, the same after recovery), and `None` inline, where nothing is re-run;
+    - `take_start` / `take_approval(event_id, *, run_id)` record the taker (`event.taken_by`,
+      migration `0004_retake_by_run.sql`, with the runner's `UPDATE (taken_at, taken_by)`
+      grant). The same run gets the event back; another run, or a take outside a durable run,
+      is still refused, so a replayed approval still does nothing (E6);
+    - `save(checkpoint, *, expected_revision, run_id)`: on a conflict, if the stored checkpoint
+      is the next revision and was saved by the same run, it is returned. Any later revision, or
+      another run's save, is still a conflict. No migration was needed: the run ID is already in
+      the checkpoint;
+    - both runners pass the run ID to every event take and checkpoint save.
+  - Tests: contract tests on both backends, and two new crash points (`inside_event_step`,
+    `inside_save_step`: the store has done the work, DBOS has not recorded the step) added to
+    the E13 matrix in both segments and both styles. That is 16 in-process cases (memory and
+    Postgres) and 8 real-kill cases. Each ends exactly like a run without a crash: completed,
+    one send, ledger SUCCEEDED, both workflows SUCCESS, the no-crash audit trail.
+  - **Check that the tests can fail.** With the DBOS seam reporting no run ID, all 8 real-kill
+    cases fail.
+  - **Known limit.** A run's save is recognised only while it is the latest. If a run were
+    recovered only after the next segment had saved over its checkpoint, the recovered run would
+    still end with `RevisionConflict`. The matter is unaffected (the next segment already built
+    on that save), but the old workflow would show ERROR. This needs the owner's approval and the
+    next segment to finish between the crash and the recovery; C4 (leases) and C5 (drain) bear
+    on it.
 - [ ] **C4 Multiple workers.** Use ledger leases with fencing tokens from P2-1. Test two worker
       processes racing on the same orphaned claim: exactly one reconciles.
 - [ ] **C5 Deploys while workflows are in flight.**
@@ -390,7 +416,7 @@ in `deployment/runbook/`.
 - [x] E13 (real-kill version): every case ends with one confirmed send, or UNKNOWN then
       reconciled; never two sends; both styles.
 - [x] A crash inside the gate step does not ask the owner a second time.
-- [ ] A crash after an event is taken, or after a checkpoint is saved, recovers to completion.
+- [x] A crash after an event is taken, or after a checkpoint is saved, recovers to completion.
 - [ ] Two workers never dispatch the same action. The loser of the lease race backs off.
 - [ ] The drain procedure has been run once, with the result recorded.
 
