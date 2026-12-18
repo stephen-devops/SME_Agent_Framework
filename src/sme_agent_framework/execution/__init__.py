@@ -7,6 +7,7 @@ from sme_agent_framework.execution.executor import ExecutionRefused, GovernedToo
 from sme_agent_framework.execution.idempotency import (
     ActionLedger,
     InMemoryActionLedger,
+    Lease,
     LedgerConflict,
     LedgerEntry,
     LedgerState,
@@ -19,6 +20,7 @@ __all__ = [
     "ExecutionRefused",
     "GovernedToolExecutor",
     "InMemoryActionLedger",
+    "Lease",
     "LedgerConflict",
     "LedgerEntry",
     "LedgerState",

@@ -27,7 +27,9 @@ from sme_agent_framework.core.models import ProposedAction, ToolResult
 from sme_agent_framework.execution.idempotency import (
     ActionLedger,
     InMemoryActionLedger,
+    Lease,
     LedgerConflict,
+    LedgerEntry,
 )
 from sme_agent_framework.execution.postgres_ledger import PostgresActionLedger
 from sme_agent_framework.gate.authorisation import (
@@ -82,6 +84,7 @@ AsyncConn = psycopg.AsyncConnection[tuple[Any, ...]]
 # Microseconds, so a timestamp that lost precision in the database would show.
 NOW = datetime(2026, 12, 17, 10, 0, 0, 123456, tzinfo=UTC)
 LATER = NOW + timedelta(minutes=5)
+MINE = Lease(holder="local", until=NOW + timedelta(minutes=5))
 OK = ToolResult(status="ok", data={"message_id": "m-1", "n": 3}, external_ref="msg-0001")
 
 
@@ -180,8 +183,8 @@ class TestLedger:
     async def test_claim_round_trips_and_only_one_wins(self, backend: Backend) -> None:
         ledger = ledgers(backend)()
         p = proposal()
-        first, entry = await ledger.claim(p, "d1", "permit-1", NOW)
-        second, existing = await ledger.claim(p, "d1", "permit-2", NOW)
+        first, entry = await ledger.claim(p, "d1", "permit-1", NOW, lease=MINE)
+        second, existing = await ledger.claim(p, "d1", "permit-2", NOW, lease=MINE)
         assert first and not second
         assert existing == entry
         assert entry.proposal == p
@@ -194,7 +197,7 @@ class TestLedger:
         make = ledgers(backend)
         p = proposal()
         results = await asyncio.gather(
-            *(make().claim(p, "d1", f"permit-{n}", NOW) for n in range(8))
+            *(make().claim(p, "d1", f"permit-{n}", NOW, lease=MINE) for n in range(8))
         )
         winners = [entry for won, entry in results if won]
         assert len(winners) == 1
@@ -202,13 +205,13 @@ class TestLedger:
 
     async def test_tokens_differ_per_action(self, backend: Backend) -> None:
         ledger = ledgers(backend)()
-        a = (await ledger.claim(proposal("a"), "d", "p", NOW))[1]
-        b = (await ledger.claim(proposal("b"), "d", "p", NOW))[1]
+        a = (await ledger.claim(proposal("a"), "d", "p", NOW, lease=MINE))[1]
+        b = (await ledger.claim(proposal("b"), "d", "p", NOW, lease=MINE))[1]
         assert a.token != b.token
 
     async def test_transition_records_and_keeps_the_result(self, backend: Backend) -> None:
         ledger = ledgers(backend)()
-        _, entry = await ledger.claim(proposal(), "d1", "p", NOW)
+        _, entry = await ledger.claim(proposal(), "d1", "p", NOW, lease=MINE)
         unknown = await ledger.transition(
             entry.action_id, expected="CLAIMED", new="UNKNOWN", token=entry.token, now=LATER,
             result=OK,
@@ -222,7 +225,7 @@ class TestLedger:
 
     async def test_transition_conflicts(self, backend: Backend) -> None:
         ledger = ledgers(backend)()
-        _, entry = await ledger.claim(proposal(), "d1", "p", NOW)
+        _, entry = await ledger.claim(proposal(), "d1", "p", NOW, lease=MINE)
         with pytest.raises(LedgerConflict):
             await ledger.transition(
                 entry.action_id, expected="CLAIMED", new="SUCCEEDED", token=entry.token + 99,
@@ -240,7 +243,7 @@ class TestLedger:
 
     async def test_disallowed_transition_is_refused(self, backend: Backend) -> None:
         ledger = ledgers(backend)()
-        _, entry = await ledger.claim(proposal(), "d1", "p", NOW)
+        _, entry = await ledger.claim(proposal(), "d1", "p", NOW, lease=MINE)
         with pytest.raises(ValueError, match="not allowed"):
             await ledger.transition(
                 entry.action_id, expected="CLAIMED", new="COMPENSATED", token=entry.token, now=NOW
@@ -248,35 +251,85 @@ class TestLedger:
 
     async def test_take_over_fences_out_the_old_holder(self, backend: Backend) -> None:
         ledger = ledgers(backend)()
-        _, entry = await ledger.claim(proposal(), "d1", "p", NOW)
-        taken = await ledger.take_over(entry.action_id, token=entry.token, now=LATER)
+        _, entry = await ledger.claim(proposal(), "d1", "p", NOW, lease=MINE)
+        taken = await ledger.take_over(entry.action_id, token=entry.token, now=LATER, lease=MINE)
         assert taken.token != entry.token and taken.state == "CLAIMED"
         with pytest.raises(LedgerConflict):  # the old holder wakes up late
             await ledger.transition(
                 entry.action_id, expected="CLAIMED", new="SUCCEEDED", token=entry.token, now=LATER
             )
         with pytest.raises(LedgerConflict):
-            await ledger.take_over(entry.action_id, token=entry.token, now=LATER)
+            await ledger.take_over(entry.action_id, token=entry.token, now=LATER, lease=MINE)
         done = await ledger.transition(
             entry.action_id, expected="CLAIMED", new="SUCCEEDED", token=taken.token, now=LATER,
             result=OK,
         )  # fmt: skip
         with pytest.raises(LedgerConflict):  # a settled action cannot be taken over
-            await ledger.take_over(entry.action_id, token=done.token, now=LATER)
+            await ledger.take_over(entry.action_id, token=done.token, now=LATER, lease=MINE)
 
     async def test_concurrent_take_overs_have_one_winner(self, backend: Backend) -> None:
         make = ledgers(backend)
-        _, entry = await make().claim(proposal(), "d1", "p", NOW)
+        _, entry = await make().claim(proposal(), "d1", "p", NOW, lease=MINE)
         results = await asyncio.gather(
-            *(make().take_over(entry.action_id, token=entry.token, now=LATER) for _ in range(6)),
+            *(
+                make().take_over(entry.action_id, token=entry.token, now=LATER, lease=MINE)
+                for _ in range(6)
+            ),
             return_exceptions=True,
         )
         assert sum(not isinstance(r, BaseException) for r in results) == 1
         assert all(isinstance(r, LedgerConflict) for r in results if isinstance(r, BaseException))
 
+    async def test_claims_are_held_under_a_lease(self, backend: Backend) -> None:
+        """GO condition 4: only the holder, or anyone once the lease expires, can take over."""
+        ledger = ledgers(backend)()
+        mine = Lease(holder="worker-a", until=LATER)
+        _, entry = await ledger.claim(proposal(), "d1", "p", NOW, lease=mine)
+        assert (entry.claimed_by, entry.lease_expires_at) == ("worker-a", LATER)
+        assert entry.held_by_other("worker-b", NOW) and not entry.held_by_other("worker-a", NOW)
+
+        theirs = Lease(holder="worker-b", until=LATER + timedelta(minutes=5))
+        with pytest.raises(LedgerConflict, match="held by worker-a"):  # a live lease
+            await ledger.take_over(entry.action_id, token=entry.token, now=NOW, lease=theirs)
+        assert await ledger.get(entry.action_id) == entry  # untouched
+
+        again = await ledger.take_over(  # the holder itself, restarted
+            entry.action_id, token=entry.token, now=NOW, lease=mine
+        )
+        assert again.token != entry.token and again.claimed_by == "worker-a"
+
+        taken = await ledger.take_over(  # the lease has expired
+            entry.action_id, token=again.token, now=LATER, lease=theirs
+        )
+        assert (taken.claimed_by, taken.lease_expires_at) == ("worker-b", theirs.until)
+        with pytest.raises(LedgerConflict):  # now worker-a is the one locked out
+            await ledger.take_over(entry.action_id, token=taken.token, now=LATER, lease=mine)
+
+    async def test_workers_racing_on_an_expired_claim_have_one_winner(
+        self, backend: Backend
+    ) -> None:
+        make = ledgers(backend)
+        _, entry = await make().claim(proposal(), "d1", "p", NOW, lease=MINE)
+        results = await asyncio.gather(
+            *(
+                make().take_over(
+                    entry.action_id,
+                    token=entry.token,
+                    now=LATER,
+                    lease=Lease(holder=f"worker-{n}", until=LATER + timedelta(minutes=5)),
+                )
+                for n in range(6)
+            ),
+            return_exceptions=True,
+        )
+        winners = [r for r in results if isinstance(r, LedgerEntry)]
+        assert len(winners) == 1
+        assert all(isinstance(r, LedgerConflict) for r in results if r not in winners)
+        assert await make().get(entry.action_id) == winners[0]
+
     async def test_mark_audited_needs_the_current_token(self, backend: Backend) -> None:
         ledger = ledgers(backend)()
-        _, entry = await ledger.claim(proposal(), "d1", "p", NOW)
+        _, entry = await ledger.claim(proposal(), "d1", "p", NOW, lease=MINE)
         await ledger.mark_audited(entry.action_id, token=entry.token + 99)
         assert not (await ledger.get(entry.action_id)).outcome_audited  # type: ignore[union-attr]
         await ledger.mark_audited(entry.action_id, token=entry.token)
@@ -288,8 +341,8 @@ class TestLedger:
 
     async def test_in_state(self, backend: Backend) -> None:
         ledger = ledgers(backend)()
-        await ledger.claim(proposal("a"), "d", "p", NOW)
-        _, b = await ledger.claim(proposal("b"), "d", "p", NOW)
+        await ledger.claim(proposal("a"), "d", "p", NOW, lease=MINE)
+        _, b = await ledger.claim(proposal("b"), "d", "p", NOW, lease=MINE)
         await ledger.transition("b", expected="CLAIMED", new="UNKNOWN", token=b.token, now=LATER)
         assert [e.action_id for e in await ledger.in_state("CLAIMED")] == ["a"]
         assert [e.action_id for e in await ledger.in_state("UNKNOWN")] == ["b"]
@@ -731,8 +784,8 @@ class TestPostgresRoles:
             assert await gate.count_permits("thread-1", risks=["external_message"]) == 1
             assert await executor_store.get_permit("permit_1") is not None
             assert await executor_store.consume_permit("permit_1")
-            _, entry = await ledger.claim(proposal(), "d1", "permit_1", NOW)
-            taken = await ledger.take_over(entry.action_id, token=entry.token, now=NOW)
+            _, entry = await ledger.claim(proposal(), "d1", "permit_1", NOW, lease=MINE)
+            taken = await ledger.take_over(entry.action_id, token=entry.token, now=NOW, lease=MINE)
             await ledger.transition(
                 entry.action_id, expected="CLAIMED", new="SUCCEEDED", token=taken.token, now=NOW,
                 result=OK,

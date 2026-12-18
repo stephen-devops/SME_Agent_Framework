@@ -385,8 +385,52 @@ Impl. Ch. 13.1, 14.
     on that save), but the old workflow would show ERROR. This needs the owner's approval and the
     next segment to finish between the crash and the recovery; C4 (leases) and C5 (drain) bear
     on it.
-- [ ] **C4 Multiple workers.** Use ledger leases with fencing tokens from P2-1. Test two worker
+- [x] **C4 Multiple workers.** Use ledger leases with fencing tokens from P2-1. Test two worker
       processes racing on the same orphaned claim: exactly one reconciles.
+  - **Result.**
+    - Every ledger claim is held under a `Lease` (`claimed_by`, `lease_expires_at`, migration
+      `0005_ledger_leases.sql`). The holder is the worker ID, which is also the worker's DBOS
+      `executor_id` (DBOS recovers only its own `executor_id`'s workflows on launch).
+    - `take_over` is one conditional UPDATE: the current fencing token, and the lease is the
+      caller's own, has expired, or is absent. It draws a new token and records the new lease.
+      Of several workers racing on the same token, exactly one wins.
+    - The executor (`worker_id`, `lease`, default 5 minutes) treats a claim as orphaned when
+      it is not running in this process and either this worker holds it (its previous process
+      died, so recovery is immediate, as in the E13 matrix) or the lease has expired. While
+      another worker's lease is live, it backs off: `execute` reports `in_progress`, `reconcile`
+      leaves the entry alone, and the vendor is not asked.
+    - A worker that loses the race backs off and reports what the ledger holds. A worker fenced
+      out while dispatching (its lease expired, another took over) writes nothing and reports
+      the recorded outcome.
+    - The in-process `_in_flight` set stays, alongside the lease, for concurrent calls within
+      one process.
+  - Tests:
+    - ledger contract on both backends: the lease is recorded; take-over refused under another
+      worker's live lease, allowed for the holder and after expiry; six workers racing on an
+      expired claim, one winner;
+    - executor: a live claim is left alone; an expired one is reconciled by another worker;
+      this worker's own orphan at once; four workers racing through a barrier at `take_over`,
+      one wins and one reconciled outcome is audited; a late worker cannot overwrite the
+      outcome;
+    - real processes (`test_two_workers_race_on_an_orphaned_claim`, both styles): worker A is
+      killed between the send and the ledger commit. Workers B and C, run in parallel, back off
+      while A's lease is live. With their clocks six minutes on, they race through a Postgres
+      barrier: one prints `won`, the other `lost`, the send is confirmed with the vendor, not
+      resent. A then restarts, DBOS recovers its segment, which finds the outcome and completes.
+      The audit trail is the no-crash trail, with one reconciled outcome.
+  - **Check that the tests can fail.** With the lease checks removed from the executor and both
+    ledgers, all five lease tests fail. In the unit test, the mutant reconciled a send that was
+    still in progress as FAILED with no effect.
+  - **Operating rules.**
+    - Each worker ID runs in one process at a time (as for DBOS's `executor_id`).
+    - The lease must outlast a dispatch: longer than any connector's timeout, with room for
+      clock skew between workers. Otherwise a reconciler may find no effect yet and record
+      FAILED for a send that then succeeds. The vendor's idempotency key still prevents a
+      second send.
+    - Nothing yet sweeps for expired claims. An orphan is reconciled when its own worker
+      restarts, when the segment is re-run, or when `reconcile` is called. A periodic sweep of
+      CLAIMED entries with expired leases (and of UNKNOWN ones) belongs with the operations work
+      (P2-8).
 - [ ] **C5 Deploys while workflows are in flight.**
   - Always set `application_version` explicitly from configuration or the release tag.
   - Write a **drain procedure**: stop intake, wait for PENDING workflows to finish or reach a
@@ -417,7 +461,7 @@ in `deployment/runbook/`.
       reconciled; never two sends; both styles.
 - [x] A crash inside the gate step does not ask the owner a second time.
 - [x] A crash after an event is taken, or after a checkpoint is saved, recovers to completion.
-- [ ] Two workers never dispatch the same action. The loser of the lease race backs off.
+- [x] Two workers never dispatch the same action. The loser of the lease race backs off.
 - [ ] The drain procedure has been run once, with the result recorded.
 
 **Depends on:** P2-1. **Unblocks:** P2-3 (the queue authority decision), the exit test.

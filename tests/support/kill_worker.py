@@ -13,7 +13,14 @@ restart: ``DBOS.launch()`` recovers the segment the dead worker left PENDING, an
 waits for it instead of starting another. On success the worker prints ``SME-SEGMENT-DONE``.
 
 ``reconcile <action_id>`` asks the vendor about an UNKNOWN action from a fresh worker and prints
-``SME-RECONCILED <state>`` (the vendor's search may have been down when the segment recovered).
+``SME-RECONCILED <state> <holder>`` (the vendor's search may have been down when the segment
+recovered).
+
+Several workers (DBOS GO condition 4): ``--worker-id`` names the worker (its lease holder and DBOS
+``executor_id``; default ``local``), ``--clock-offset-minutes`` moves its clock on (to let a lease
+expire), and ``--race N`` holds its ``take_over`` until N workers have reached theirs (a barrier
+in the ``race_barrier`` table, which the test creates), so they race on the same fencing token. It
+then prints ``SME-TAKE-OVER won`` or ``SME-TAKE-OVER lost``.
 
 Reads ``SME_DATABASE_URL`` from the environment (or the repository's ``.env``).
 """
@@ -24,11 +31,16 @@ import argparse
 import asyncio
 import os
 from dataclasses import dataclass
-from typing import NoReturn, get_args
+from datetime import timedelta
+from typing import Any, NoReturn, get_args
+
+import psycopg
+from psycopg import sql
 
 from sme_agent_framework.audit.postgres import PostgresAuditSink
 from sme_agent_framework.connectors.catalogue import phase1_registry
 from sme_agent_framework.env import load_local_env
+from sme_agent_framework.execution.idempotency import LedgerConflict
 from sme_agent_framework.worker import run_segment
 from support.durable import (
     AUDIT_WRITER,
@@ -44,6 +56,8 @@ READY = "SME-WORKER-READY"
 CRASH = "SME-CRASH-POINT"
 DONE = "SME-SEGMENT-DONE"
 RECONCILED = "SME-RECONCILED"
+TAKE_OVER = "SME-TAKE-OVER"
+RACE_TIMEOUT = 30.0  # seconds to wait for the other racers
 
 
 @dataclass
@@ -57,6 +71,41 @@ class KillPlan(CrashPlan):
         raise AssertionError("unreachable: the worker is killed at the crash point")
 
 
+class RacingLedger:
+    """The worker's ledger, holding ``take_over`` until ``n`` workers have reached theirs."""
+
+    def __init__(self, inner: Any, dsn: str, schema: str, worker_id: str, n: int):
+        self.inner = inner
+        self._dsn, self._schema, self._worker_id, self._n = dsn, schema, worker_id, n
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    async def take_over(self, action_id: str, **kwargs: Any) -> Any:
+        await self._barrier()
+        try:
+            entry = await self.inner.take_over(action_id, **kwargs)
+        except LedgerConflict:
+            print(f"{TAKE_OVER} lost", flush=True)
+            raise
+        print(f"{TAKE_OVER} won", flush=True)
+        return entry
+
+    async def _barrier(self) -> None:
+        table = sql.Identifier(self._schema, "race_barrier")
+        async with await psycopg.AsyncConnection.connect(self._dsn, autocommit=True) as conn:
+            await conn.execute(
+                sql.SQL("INSERT INTO {} (worker) VALUES (%s)").format(table), (self._worker_id,)
+            )
+            async with asyncio.timeout(RACE_TIMEOUT):
+                while True:
+                    cur = await conn.execute(sql.SQL("SELECT count(*) FROM {}").format(table))
+                    row = await cur.fetchone()
+                    if row is not None and row[0] >= self._n:
+                        return
+                    await asyncio.sleep(0.05)
+
+
 def parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--style", choices=get_args(Style), required=True)
@@ -64,6 +113,9 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dbos-schema", required=True, help="schema for DBOS's tables")
     parser.add_argument("--crash-at", choices=get_args(CrashPoint))
     parser.add_argument("--vendor-cannot-look", action="store_true")
+    parser.add_argument("--worker-id", default="local")
+    parser.add_argument("--clock-offset-minutes", type=int, default=0)
+    parser.add_argument("--race", type=int, default=0, help="racers to wait for at take_over")
     parser.add_argument("kind", choices=["start", "resume", "reconcile"])
     parser.add_argument("event_id", help="the event to run, or the action to reconcile")
     return parser.parse_args(argv)
@@ -83,7 +135,11 @@ async def main(args: argparse.Namespace) -> None:
         can_look=not args.vendor_cannot_look,
         stores="postgres",
         durable_vendor=True,
+        worker_id=args.worker_id,
+        clock_offset=timedelta(minutes=args.clock_offset_minutes),
     )
+    if args.race:
+        stack.ledger = RacingLedger(stack.ledger, dsn, args.schema, args.worker_id, args.race)  # type: ignore[assignment]
     plan: KillPlan | None = None
     if args.crash_at:
         plan = KillPlan(args.crash_at)
@@ -93,7 +149,7 @@ async def main(args: argparse.Namespace) -> None:
     try:
         if args.kind == "reconcile":
             entry = await process.executor.reconcile(args.event_id)
-            print(f"{RECONCILED} {entry.state}", flush=True)
+            print(f"{RECONCILED} {entry.state} {entry.claimed_by}", flush=True)
         else:
             run_id = await run_segment(process.segments, args.kind, args.event_id)
             print(f"{DONE} {run_id}", flush=True)

@@ -3,6 +3,7 @@ stale-fact recheck, enabled-status check. Permits come from the real SMEGate."""
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
@@ -23,7 +24,12 @@ from sme_agent_framework.core.configuration import Configuration, load_configura
 from sme_agent_framework.core.models import ProposedAction, RunContextData, ToolResult
 from sme_agent_framework.execution import executor as ex
 from sme_agent_framework.execution.executor import ExecutionRefused, GovernedToolExecutor
-from sme_agent_framework.execution.idempotency import InMemoryActionLedger, LedgerConflict
+from sme_agent_framework.execution.idempotency import (
+    InMemoryActionLedger,
+    Lease,
+    LedgerConflict,
+    LedgerEntry,
+)
 from sme_agent_framework.gate.authorisation import (
     ApprovalRecord,
     InMemoryAuthorisationStore,
@@ -109,6 +115,31 @@ class Harness:
         self.gate = SMEGate(**common)
         self.executor = GovernedToolExecutor(
             **common, connectors=self.connectors, ledger=self.ledger
+        )
+
+    def lease(self, holder: str = "local", minutes: int = 5) -> Lease:
+        """A claim held by ``holder`` (by default this executor's own worker)."""
+        return Lease(holder=holder, until=self.now + timedelta(minutes=minutes))
+
+    def worker(
+        self,
+        worker_id: str,
+        lease: timedelta = ex.DEFAULT_LEASE,
+        connectors: dict[str, Any] | None = None,
+        ledger: Any = None,
+    ) -> GovernedToolExecutor:
+        """Another worker on the same stores and vendor."""
+        return GovernedToolExecutor(
+            registry=self.registry,
+            config_source=lambda agent_id: self.config if agent_id == "credit_control" else None,
+            facts=self.facts,
+            store=self.store,
+            audit=self.audit,
+            clock=lambda: self.now,
+            connectors=connectors or self.connectors,
+            ledger=ledger or self.ledger,
+            worker_id=worker_id,
+            lease=lease,
         )
 
     @property
@@ -427,7 +458,7 @@ class TestUncertain:
     async def test_orphaned_claim_reconciled_and_late_worker_fenced(self, h: Harness) -> None:
         # Simulate a crash after the vendor effect and before the ledger commit (T9's 4th point).
         p, permit_id = await h.permitted("gmail.send_reminder", reminder())
-        _, orphan = await h.ledger.claim(p, p.action_digest(), permit_id, h.now)
+        _, orphan = await h.ledger.claim(p, p.action_digest(), permit_id, h.now, lease=h.lease())
         args = h.registry.validate_args(p.tool, p.args)
         await h.gmail.invoke("send_reminder", args, idempotency_key=p.action_id)
 
@@ -446,7 +477,7 @@ class TestUncertain:
 
     async def test_repeat_of_in_flight_action_reports_in_progress(self, h: Harness) -> None:
         p, permit_id = await h.permitted("gmail.send_reminder", reminder())
-        await h.ledger.claim(p, p.action_digest(), permit_id, h.now)
+        await h.ledger.claim(p, p.action_digest(), permit_id, h.now, lease=h.lease())
         h.executor._in_flight.add(p.action_id)
         again = await h.executor.execute(p, permit_id)
         assert again.status == "unknown" and again.data["code"] == ex.IN_PROGRESS
@@ -455,14 +486,14 @@ class TestUncertain:
     async def test_orphaned_claim_with_no_effect_is_not_sent(self, h: Harness) -> None:
         # A crash after the claim and before the vendor call: the lookup finds nothing.
         p, permit_id = await h.permitted("gmail.send_reminder", reminder())
-        await h.ledger.claim(p, p.action_digest(), permit_id, h.now)
+        await h.ledger.claim(p, p.action_digest(), permit_id, h.now, lease=h.lease())
         again = await h.executor.execute(p, permit_id)
         assert again.status == "failed" and again.data["code"] == ex.NO_EFFECT
         assert h.gmail.attempts == [] and h.world.gmail.sent == []
 
     async def test_reconcile_leaves_in_flight_action_alone(self, h: Harness) -> None:
         p, permit_id = await h.permitted("gmail.send_reminder", reminder())
-        await h.ledger.claim(p, p.action_digest(), permit_id, h.now)
+        await h.ledger.claim(p, p.action_digest(), permit_id, h.now, lease=h.lease())
         h.executor._in_flight.add(p.action_id)
         assert (await h.executor.reconcile(p.action_id)).state == "CLAIMED"
 
@@ -472,6 +503,137 @@ class TestUncertain:
 
 
 # --- Dispatch-time checks: E10, E11 and policy ----------------------------------------------
+
+
+class SlowGmail:
+    """Gmail whose send takes effect, then does not return until released: a worker that is
+    still dispatching when its lease runs out."""
+
+    def __init__(self, inner: FakeConnector):
+        self.inner = inner
+        self.sent = asyncio.Event()
+        self.release = asyncio.Event()
+
+    @property
+    def name(self) -> str:
+        return self.inner.name
+
+    async def invoke(self, action: str, args: BaseModel, *, idempotency_key: str) -> ToolResult:
+        result = await self.inner.invoke(action, args, idempotency_key=idempotency_key)
+        self.sent.set()
+        await self.release.wait()
+        return result
+
+    async def find_effect(self, action: str, idempotency_key: str) -> ToolResult | None:
+        return await self.inner.find_effect(action, idempotency_key)  # type: ignore[attr-defined]
+
+
+class RacingLedger:
+    """The shared ledger, with every ``take_over`` held until ``n`` workers have read the entry
+    and asked: a real race on the fencing token."""
+
+    def __init__(self, inner: InMemoryActionLedger, n: int):
+        self.inner = inner
+        self.barrier = asyncio.Barrier(n)
+        self.won: list[str] = []
+        self.lost: list[str] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    async def take_over(self, action_id: str, *, lease: Lease, **kwargs: Any) -> LedgerEntry:
+        await self.barrier.wait()
+        try:
+            entry = await self.inner.take_over(action_id, lease=lease, **kwargs)
+        except LedgerConflict:
+            self.lost.append(lease.holder)
+            raise
+        self.won.append(lease.holder)
+        return entry
+
+
+def reconciled_outcomes(h: Harness, action_id: str) -> list[dict[str, Any]]:
+    return [
+        e.payload
+        for e in h.audit.of_kind("outcome")
+        if e.action_id == action_id and e.payload.get("reconciled")
+    ]
+
+
+class TestWorkers:
+    """Several workers on one ledger: leases and fencing (DBOS GO condition 4)."""
+
+    async def test_another_workers_live_claim_is_left_alone(self, h: Harness) -> None:
+        p, permit_id = await h.permitted("gmail.send_reminder", reminder())
+        await h.ledger.claim(p, p.action_digest(), permit_id, h.now, lease=h.lease("worker-a"))
+
+        # The lease is live: worker-a may still be sending. "local" backs off on both paths.
+        again = await h.executor.execute(p, permit_id)
+        assert again.status == "unknown" and again.data["code"] == ex.IN_PROGRESS
+        entry = await h.executor.reconcile(p.action_id)
+        assert entry.state == "CLAIMED" and entry.claimed_by == "worker-a"
+        assert h.gmail.attempts == [] and reconciled_outcomes(h, p.action_id) == []
+
+    async def test_an_expired_claim_is_reconciled_by_another_worker(self, h: Harness) -> None:
+        p, permit_id = await h.permitted("gmail.send_reminder", reminder())
+        await h.ledger.claim(p, p.action_digest(), permit_id, h.now, lease=h.lease("worker-a"))
+        args = h.registry.validate_args(p.tool, p.args)
+        await h.gmail.invoke("send_reminder", args, idempotency_key=p.action_id)  # then died
+
+        h.now += timedelta(minutes=6)  # worker-a's lease has run out
+        entry = await h.executor.reconcile(p.action_id)
+        assert entry.state == "SUCCEEDED" and entry.claimed_by == "local"
+        assert len(h.world.gmail.sent) == 1 and len(reconciled_outcomes(h, p.action_id)) == 1
+
+    async def test_this_workers_own_orphan_is_reconciled_at_once(self, h: Harness) -> None:
+        """A restarted worker need not wait for its own lease: its old process is gone."""
+        p, permit_id = await h.permitted("gmail.send_reminder", reminder())
+        await h.ledger.claim(p, p.action_digest(), permit_id, h.now, lease=h.lease("local"))
+        entry = await h.executor.reconcile(p.action_id)
+        assert entry.state == "FAILED"  # nothing was sent before the crash
+        assert entry.result is not None and entry.result.data["code"] == ex.NO_EFFECT
+
+    async def test_workers_racing_on_an_orphan_reconcile_it_once(self, h: Harness) -> None:
+        p, permit_id = await h.permitted("gmail.send_reminder", reminder())
+        await h.ledger.claim(p, p.action_digest(), permit_id, h.now, lease=h.lease("worker-a"))
+        args = h.registry.validate_args(p.tool, p.args)
+        await h.gmail.invoke("send_reminder", args, idempotency_key=p.action_id)
+        h.now += timedelta(minutes=6)
+
+        racing = RacingLedger(h.ledger, 4)
+        workers = [h.worker(f"worker-{n}", ledger=racing) for n in "bcde"]
+        entries = await asyncio.gather(*(w.reconcile(p.action_id) for w in workers))
+        # All four read the orphan and tried to take it over; one won, three backed off.
+        assert len(racing.won) == 1 and len(racing.lost) == 3
+        final = await h.ledger.get(p.action_id)
+        assert final is not None and final.state == "SUCCEEDED"
+        assert final.claimed_by == racing.won[0]
+        assert len(reconciled_outcomes(h, p.action_id)) == 1  # exactly one reconciled it
+        # The others backed off, seeing the winner's claim or its outcome.
+        assert all(e.claimed_by == final.claimed_by for e in entries)
+        assert len(h.world.gmail.sent) == 1
+
+    async def test_a_late_worker_cannot_overwrite_the_outcome(self, h: Harness) -> None:
+        """worker-a is still dispatching when its lease runs out; worker-b reconciles. When
+        worker-a's send returns, it is fenced out and reports what the ledger holds."""
+        p, permit_id = await h.permitted("gmail.send_reminder", reminder())
+        slow = SlowGmail(h.gmail)
+        worker_a = h.worker("worker-a", connectors={**h.connectors, "gmail": slow})
+        sending = asyncio.create_task(worker_a.execute(p, permit_id))
+        await slow.sent.wait()
+
+        h.now += timedelta(minutes=6)
+        entry = await h.worker("worker-b").reconcile(p.action_id)
+        assert entry.state == "SUCCEEDED" and entry.claimed_by == "worker-b"
+
+        slow.release.set()
+        result = await sending
+        assert result.status == "ok" and result.data == entry.result.data  # type: ignore[union-attr]
+        final = await h.ledger.get(p.action_id)
+        assert final == entry  # worker-a wrote nothing
+        outcomes = [e for e in h.audit.of_kind("outcome") if e.action_id == p.action_id]
+        assert len(outcomes) == 1 and outcomes[0].payload["reconciled"]
+        assert len(h.world.gmail.sent) == 1
 
 
 class TestDispatchChecks:
@@ -626,6 +788,10 @@ class TestConstruction:
                 clock=lambda: MONDAY_10,
                 rechecks={"gmail.forward": ()},
             )
+
+    def test_lease_must_be_positive(self, h: Harness) -> None:
+        with pytest.raises(ValueError, match="lease"):
+            h.worker("worker-a", lease=timedelta(0))
 
     async def test_naive_clock_rejected(self, h: Harness) -> None:
         p, permit_id = await h.permitted("xero.find_invoice", FIND)

@@ -15,6 +15,11 @@ Transitions are compare-and-swap: the caller states the state it expects and its
 and the change fails if either has moved on. Taking over an orphaned claim issues a new token, so
 a worker that wakes up late cannot overwrite the outcome (worker fencing).
 
+Every claim is held under a **lease** (DBOS GO condition 4): the worker that holds it and until
+when. ``take_over`` succeeds only for the holder itself, or once the lease has expired, so a
+worker never reconciles an action another live worker is still carrying out. Of several workers
+racing to take over the same orphaned claim, the token compare-and-swap lets exactly one win.
+
 Two implementations share the ``ActionLedger`` interface: the in-memory ledger (the Phase 1
 harness store, D17) and ``PostgresActionLedger`` (``execution.postgres_ledger``), where the unique
 action ID is a primary key and each transition one conditional UPDATE.
@@ -44,7 +49,18 @@ ALLOWED_TRANSITIONS: dict[LedgerState, frozenset[LedgerState]] = {
 
 
 class LedgerConflict(RuntimeError):
-    """A compare-and-swap transition lost: the state or fencing token has moved on."""
+    """A compare-and-swap transition lost: the state or fencing token has moved on, or another
+    worker holds a live lease on the entry."""
+
+
+@dataclass(frozen=True)
+class Lease:
+    """Who holds a claim, and until when. A worker ID runs in one process at a time (like DBOS's
+    ``executor_id``), so a claim held by this worker's ID but not running in this process was
+    left behind by its previous process."""
+
+    holder: str
+    until: datetime
 
 
 @dataclass(frozen=True)
@@ -58,10 +74,21 @@ class LedgerEntry:
     updated_at: datetime
     result: ToolResult | None = None
     outcome_audited: bool = False
+    claimed_by: str | None = None  # the lease holder; None for entries from before leases
+    lease_expires_at: datetime | None = None
 
     @property
     def action_id(self) -> str:
         return self.proposal.action_id
+
+    def held_by_other(self, worker: str, now: datetime) -> bool:
+        """Whether another worker holds a live lease on this entry."""
+        return (
+            self.claimed_by is not None
+            and self.claimed_by != worker
+            and self.lease_expires_at is not None
+            and now < self.lease_expires_at
+        )
 
 
 class ActionLedger(Protocol):
@@ -70,7 +97,7 @@ class ActionLedger(Protocol):
     async def get(self, action_id: str) -> LedgerEntry | None: ...
 
     async def claim(
-        self, p: ProposedAction, digest: str, permit_id: str, now: datetime
+        self, p: ProposedAction, digest: str, permit_id: str, now: datetime, *, lease: Lease
     ) -> tuple[bool, LedgerEntry]: ...
 
     async def transition(
@@ -84,7 +111,9 @@ class ActionLedger(Protocol):
         result: ToolResult | None = None,
     ) -> LedgerEntry: ...
 
-    async def take_over(self, action_id: str, *, token: int, now: datetime) -> LedgerEntry: ...
+    async def take_over(
+        self, action_id: str, *, token: int, now: datetime, lease: Lease
+    ) -> LedgerEntry: ...
 
     async def mark_audited(self, action_id: str, *, token: int) -> None: ...
 
@@ -101,9 +130,10 @@ class InMemoryActionLedger:
         return self._entries.get(action_id)
 
     async def claim(
-        self, p: ProposedAction, digest: str, permit_id: str, now: datetime
+        self, p: ProposedAction, digest: str, permit_id: str, now: datetime, *, lease: Lease
     ) -> tuple[bool, LedgerEntry]:
-        """Claim the action. Returns ``(True, entry)`` for a new claim, or ``(False, existing)``.
+        """Claim the action under ``lease``. Returns ``(True, entry)`` for a new claim, or
+        ``(False, existing)``.
 
         Only one caller ever gets ``True`` for an action ID.
         """
@@ -119,6 +149,8 @@ class InMemoryActionLedger:
                 token=self._next_token(),
                 claimed_at=now,
                 updated_at=now,
+                claimed_by=lease.holder,
+                lease_expires_at=lease.until,
             )
             self._entries[p.action_id] = entry
             return True, entry
@@ -155,13 +187,26 @@ class InMemoryActionLedger:
             self._entries[action_id] = updated
             return updated
 
-    async def take_over(self, action_id: str, *, token: int, now: datetime) -> LedgerEntry:
-        """Fence out the current holder of a CLAIMED or UNKNOWN entry, for reconciliation."""
+    async def take_over(
+        self, action_id: str, *, token: int, now: datetime, lease: Lease
+    ) -> LedgerEntry:
+        """Fence out the current holder of a CLAIMED or UNKNOWN entry, for reconciliation, and
+        hold it under ``lease``. Refused while another worker's lease is live."""
         async with self._lock:
             entry = self._entries.get(action_id)
             if entry is None or entry.token != token or entry.state not in {"CLAIMED", "UNKNOWN"}:
                 raise LedgerConflict(f"cannot take over {action_id}")
-            updated = replace(entry, token=self._next_token(), updated_at=now)
+            if entry.held_by_other(lease.holder, now):
+                raise LedgerConflict(
+                    f"{action_id} is held by {entry.claimed_by} until {entry.lease_expires_at}"
+                )
+            updated = replace(
+                entry,
+                token=self._next_token(),
+                updated_at=now,
+                claimed_by=lease.holder,
+                lease_expires_at=lease.until,
+            )
             self._entries[action_id] = updated
             return updated
 

@@ -5,7 +5,9 @@ so an action's progress survives the process that claimed it:
 
 * ``claim`` is one ``INSERT … ON CONFLICT DO NOTHING``: only one caller ever wins an action ID.
 * ``transition`` is one ``UPDATE … WHERE state = expected AND token = token``.
-* ``take_over`` draws a new token from ``action_ledger_token_seq``, fencing out the old holder.
+* ``take_over`` draws a new token from ``action_ledger_token_seq``, fencing out the old holder,
+  in one ``UPDATE`` that also checks the lease (``claimed_by``, ``lease_expires_at``, migration
+  0005): only the holder, or anyone once the lease has expired, can take over.
 
 The executor logs in as (or drops to) ``sme_executor``.
 """
@@ -21,6 +23,7 @@ from psycopg.types.json import Jsonb
 from sme_agent_framework.core.models import ProposedAction, ToolResult
 from sme_agent_framework.execution.idempotency import (
     ALLOWED_TRANSITIONS,
+    Lease,
     LedgerConflict,
     LedgerEntry,
     LedgerState,
@@ -28,7 +31,8 @@ from sme_agent_framework.execution.idempotency import (
 from sme_agent_framework.persistence.postgres import AsyncConn, PostgresStore
 
 _COLUMNS = (
-    "proposal, digest, permit_id, state, token, claimed_at, updated_at, result, outcome_audited"
+    "proposal, digest, permit_id, state, token, claimed_at, updated_at, result, outcome_audited,"
+    " claimed_by, lease_expires_at"
 )
 
 
@@ -43,6 +47,8 @@ def _entry(row: Sequence[Any]) -> LedgerEntry:
         updated_at=row[6],
         result=ToolResult.model_validate(row[7]) if row[7] is not None else None,
         outcome_audited=row[8],
+        claimed_by=row[9],
+        lease_expires_at=row[10],
     )
 
 
@@ -54,17 +60,28 @@ class PostgresActionLedger(PostgresStore):
         return await self._run(fn)
 
     async def claim(
-        self, p: ProposedAction, digest: str, permit_id: str, now: datetime
+        self, p: ProposedAction, digest: str, permit_id: str, now: datetime, *, lease: Lease
     ) -> tuple[bool, LedgerEntry]:
-        """Claim the action. Returns ``(True, entry)`` for a new claim, or ``(False, existing)``."""
+        """Claim the action under ``lease``. Returns ``(True, entry)`` for a new claim, or
+        ``(False, existing)``."""
 
         async def fn(conn: AsyncConn) -> tuple[bool, LedgerEntry]:
             cur = await conn.execute(
                 "INSERT INTO action_ledger"
-                " (action_id, proposal, digest, permit_id, state, claimed_at, updated_at)"
-                " VALUES (%s, %s, %s, %s, 'CLAIMED', %s, %s)"
+                " (action_id, proposal, digest, permit_id, state, claimed_at, updated_at,"
+                " claimed_by, lease_expires_at)"
+                " VALUES (%s, %s, %s, %s, 'CLAIMED', %s, %s, %s, %s)"
                 f" ON CONFLICT (action_id) DO NOTHING RETURNING {_COLUMNS}",
-                (p.action_id, Jsonb(p.model_dump(mode="json")), digest, permit_id, now, now),
+                (
+                    p.action_id,
+                    Jsonb(p.model_dump(mode="json")),
+                    digest,
+                    permit_id,
+                    now,
+                    now,
+                    lease.holder,
+                    lease.until,
+                ),
             )
             row = await cur.fetchone()
             if row is not None:
@@ -111,21 +128,32 @@ class PostgresActionLedger(PostgresStore):
 
         return await self._run(fn)
 
-    async def take_over(self, action_id: str, *, token: int, now: datetime) -> LedgerEntry:
-        """Fence out the current holder of a CLAIMED or UNKNOWN entry, for reconciliation."""
+    async def take_over(
+        self, action_id: str, *, token: int, now: datetime, lease: Lease
+    ) -> LedgerEntry:
+        """Fence out the current holder of a CLAIMED or UNKNOWN entry, for reconciliation, and
+        hold it under ``lease``. Refused while another worker's lease is live."""
 
         async def fn(conn: AsyncConn) -> LedgerEntry:
             cur = await conn.execute(
                 "UPDATE action_ledger"
-                " SET token = nextval('action_ledger_token_seq'), updated_at = %s"
+                " SET token = nextval('action_ledger_token_seq'), updated_at = %s,"
+                " claimed_by = %s, lease_expires_at = %s"
                 " WHERE action_id = %s AND token = %s AND state IN ('CLAIMED', 'UNKNOWN')"
+                " AND (claimed_by IS NULL OR claimed_by = %s"
+                " OR lease_expires_at IS NULL OR lease_expires_at <= %s)"
                 f" RETURNING {_COLUMNS}",
-                (now, action_id, token),
+                (now, lease.holder, lease.until, action_id, token, lease.holder, now),
             )
             row = await cur.fetchone()
-            if row is None:
-                raise LedgerConflict(f"cannot take over {action_id}")
-            return _entry(row)
+            if row is not None:
+                return _entry(row)
+            current = await _get(conn, action_id)
+            if current is not None and current.held_by_other(lease.holder, now):
+                raise LedgerConflict(
+                    f"{action_id} is held by {current.claimed_by} until {current.lease_expires_at}"
+                )
+            raise LedgerConflict(f"cannot take over {action_id}")
 
         return await self._run(fn)
 

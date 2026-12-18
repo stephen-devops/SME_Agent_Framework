@@ -29,7 +29,7 @@ import asyncio
 import copy
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal, NoReturn
 
 from dbos import DBOS
@@ -323,6 +323,10 @@ class DurableStack:
     can_look: bool = True  # whether the vendor's search works during reconciliation
     stores: Stores = "memory"
     durable_vendor: bool = False
+    # The worker (GO condition 4): the executor's lease holder and DBOS's executor_id, so a
+    # restarted worker recovers its own segments and reconciles its own claims at once.
+    worker_id: str = "local"
+    clock_offset: timedelta = timedelta(0)  # this worker's clock, relative to the matter's
     boots: int = 0
 
     def __post_init__(self) -> None:
@@ -388,11 +392,12 @@ class DurableStack:
         gate_store = CrashingStore(self.gate_store, plan)
         gate = CrashingGate(SMEGate(**common, store=gate_store, facts=self.facts), plan)
         executor = GovernedToolExecutor(
-            **common,
+            **common | {"clock": lambda: self.now + self.clock_offset},
             store=self.executor_store,
             facts=self.facts,
             connectors=connectors,
             ledger=self.ledger,
+            worker_id=self.worker_id,
         )
         shared: dict[str, Any] = {
             "registry": self.registry,
@@ -423,7 +428,13 @@ class DurableStack:
                 workflows={"credit_control": judge}, state=self.wf_state, **shared
             )
         segments = SegmentWorkflows(self.style, runner)
-        DBOS(config=dbos_config(database_url=self.database_url, schema=self.dbos_schema))
+        DBOS(
+            config=dbos_config(
+                database_url=self.database_url,
+                schema=self.dbos_schema,
+                executor_id=self.worker_id,
+            )
+        )
         DBOS.launch()
         return Process(segments=segments, executor=executor, plan=plan)
 

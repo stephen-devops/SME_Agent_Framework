@@ -11,7 +11,8 @@ caller that skips the gate gets nothing.
    thread, actor, tool, risk class and policy version (E7, E8).
 2. **Repeat**: if the ledger already has this action, return its recorded outcome, or an
    ``unknown`` result while it is in progress or awaiting reconciliation. A claim that is not
-   running here was orphaned by a crash: it is reconciled first (T9). Never a second dispatch.
+   running anywhere was orphaned by a crash: it is reconciled first (T9). Never a second
+   dispatch.
 3. **Dispatch checks** (``ToolResult(status="denied")``, nothing sent): the permit is unexpired
    and unused; the agent is still configured, enabled and allowed the tool, under the same policy
    version (E10); facts that may have gone stale still hold (E11, D10).
@@ -25,12 +26,26 @@ caller that skips the gate gets nothing.
 
 ``reconcile(action_id)`` settles an ``UNKNOWN`` action, or a ``CLAIMED`` one left behind by a crash,
 by asking the connector whether the effect happened (Impl. Ch. 14). It never re-sends.
+
+**Several workers** (DBOS GO condition 4). Each executor runs as one worker (``worker_id``, the
+same as its DBOS ``executor_id``) and holds every claim under a lease (``Lease``). A claim is
+orphaned, and reconciled, when it is not running in this process and either this worker holds it
+(its previous process died) or its lease has expired. While another worker's lease is live, this
+one backs off: the action is reported as in progress and the vendor is not asked. Of several
+workers racing on the same orphaned claim, the ledger's ``take_over`` lets exactly one through;
+the others back off. A worker fenced out while it was dispatching (its lease expired and another
+took over) cannot overwrite the outcome: it reports what the ledger holds instead.
+
+The lease must outlast a dispatch: longer than any connector's timeout, with room for clock skew
+between workers. A worker that is still dispatching when its lease runs out can be reconciled
+under; the vendor's idempotency key still prevents a second effect, but the reconciler may see
+no effect yet and record ``FAILED`` for an action that then succeeds.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal, NoReturn
 
 from pydantic import BaseModel
@@ -48,6 +63,8 @@ from sme_agent_framework.core.models import AuditEntry, ProposedAction, ToolResu
 from sme_agent_framework.execution.idempotency import (
     TERMINAL,
     ActionLedger,
+    Lease,
+    LedgerConflict,
     LedgerEntry,
     LedgerState,
 )
@@ -71,6 +88,10 @@ AUDIT_UNAVAILABLE = "audit_unavailable"
 IN_PROGRESS = "in_progress"
 AWAITING_RECONCILIATION = "awaiting_reconciliation"
 NO_EFFECT = "no_effect"
+
+# How long a claim is held before another worker may reconcile it. Must outlast a dispatch: longer
+# than any connector's timeout, with room for clock skew between workers.
+DEFAULT_LEASE = timedelta(minutes=5)
 
 # The permit fields that must match the proposal exactly.
 _BOUND_FIELDS = (
@@ -115,6 +136,8 @@ class GovernedToolExecutor:
         audit: AuditSink,
         clock: Clock,
         rechecks: Mapping[str, tuple[Recheck, ...]] = PHASE1_RECHECKS,
+        worker_id: str = "local",
+        lease: timedelta = DEFAULT_LEASE,
     ):
         missing = sorted({spec.connector for spec in registry} - set(connectors))
         if missing:
@@ -131,7 +154,18 @@ class GovernedToolExecutor:
         self._audit = audit
         self._clock = clock
         self._rechecks = rechecks
-        self._in_flight: set[str] = set()
+        if lease <= timedelta(0):
+            raise ValueError("the lease must be positive")
+        self._worker_id = worker_id
+        self._lease = lease
+        self._in_flight: set[str] = set()  # claims this process is dispatching or reconciling
+
+    @property
+    def worker_id(self) -> str:
+        return self._worker_id
+
+    def _lease_from(self, now: datetime) -> Lease:
+        return Lease(holder=self._worker_id, until=now + self._lease)
 
     # Execute -------------------------------------------------------------------------------
 
@@ -165,21 +199,26 @@ class GovernedToolExecutor:
         except Exception:  # noqa: BLE001 - no effect is dispatched unless it is recorded
             return _denied(AUDIT_UNAVAILABLE, "the dispatch could not be recorded; nothing sent")
 
-        claimed, entry = await self._ledger.claim(p, digest, permit_id, now)
+        claimed, entry = await self._ledger.claim(
+            p, digest, permit_id, now, lease=self._lease_from(now)
+        )
         if not claimed:
             return await self._repeat(p, digest, entry)
         self._in_flight.add(p.action_id)
         try:
+            state: LedgerState
             if not await self._store.consume_permit(permit_id):
                 # Lost a race for the permit; nothing has been sent.
-                result = _denied(PERMIT_USED, "this permit has already been used")
-                await self._settle(entry, "FAILED", result)
-                return result
-            state, result = await self._dispatch(spec, args, p.action_id)
-            await self._settle(entry, state, result)
-            return result
+                state, result = "FAILED", _denied(PERMIT_USED, "this permit has already been used")
+            else:
+                state, result = await self._dispatch(spec, args, p.action_id)
+            settled = await self._settle(entry, state, result)
         finally:
             self._in_flight.discard(p.action_id)
+        if settled.token != entry.token:
+            # Fenced out: another worker took the claim over while this one was dispatching.
+            return await self._repeat(p, digest, settled)
+        return result
 
     async def _verify_permit(
         self, p: ProposedAction, digest: str, permit_id: str, now: datetime
@@ -209,8 +248,9 @@ class GovernedToolExecutor:
                 self._now(),
             )
         if entry.state == "CLAIMED" and entry.action_id not in self._in_flight:
-            # Claimed, but not running here: a crash interrupted the dispatch (a workflow
-            # recovered after a crash calls again). Ask the vendor; never dispatch again.
+            # Claimed, but not running here. If no other worker holds a live lease on it, a
+            # crash interrupted the dispatch (a workflow recovered after a crash calls again):
+            # ask the vendor, never dispatch again. Otherwise ``reconcile`` backs off.
             entry = await self.reconcile(entry.action_id)
         if entry.state in TERMINAL:
             assert entry.result is not None
@@ -309,8 +349,27 @@ class GovernedToolExecutor:
             return entry
         if entry.state not in {"CLAIMED", "UNKNOWN"} or action_id in self._in_flight:
             return entry  # still running here; nothing to reconcile
+        now = self._now()
+        if entry.held_by_other(self._worker_id, now):
+            return entry  # another worker is still on it: back off
 
-        entry = await self._ledger.take_over(action_id, token=entry.token, now=self._now())
+        self._in_flight.add(action_id)
+        try:
+            return await self._reconcile(entry, now)
+        finally:
+            self._in_flight.discard(action_id)
+
+    async def _reconcile(self, entry: LedgerEntry, now: datetime) -> LedgerEntry:
+        action_id = entry.action_id
+        try:
+            entry = await self._ledger.take_over(
+                action_id, token=entry.token, now=now, lease=self._lease_from(now)
+            )
+        except LedgerConflict:
+            # Another worker got there first (or its lease is live): back off.
+            current = await self._ledger.get(action_id)
+            assert current is not None
+            return current
         if entry.state == "CLAIMED":
             entry = await self._ledger.transition(
                 action_id,
@@ -362,15 +421,24 @@ class GovernedToolExecutor:
         *,
         reconciled: bool = False,
     ) -> LedgerEntry:
-        """Ledger first (the record that prevents a repeat), then the outcome audit entry."""
-        settled = await self._ledger.transition(
-            entry.action_id,
-            expected=entry.state,
-            new=state,
-            token=entry.token,
-            now=self._now(),
-            result=result,
-        )
+        """Ledger first (the record that prevents a repeat), then the outcome audit entry.
+
+        If another worker has since taken the claim over (a new fencing token), nothing is
+        written: the entry as the ledger now holds it is returned, with a different token."""
+        try:
+            settled = await self._ledger.transition(
+                entry.action_id,
+                expected=entry.state,
+                new=state,
+                token=entry.token,
+                now=self._now(),
+                result=result,
+            )
+        except LedgerConflict:
+            current = await self._ledger.get(entry.action_id)
+            if current is None or current.token == entry.token:
+                raise
+            return current
         await self._audit_outcome(settled, reconciled=reconciled)
         return await self._ledger.get(entry.action_id) or settled
 

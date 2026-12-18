@@ -36,7 +36,7 @@ from support.durable import (
     Style,
     first_contact_world,
 )
-from support.kill_worker import CRASH, DONE, RECONCILED
+from support.kill_worker import CRASH, DONE, RECONCILED, TAKE_OVER
 from support.vendor import create_sent_mail_table
 
 from sme_agent_framework.audit.postgres import PostgresAuditSink, read_entries, verify_chain
@@ -75,6 +75,9 @@ class Worker:
         *,
         crash_at: CrashPoint | None = None,
         vendor_cannot_look: bool = False,
+        worker_id: str = "local",
+        clock_offset_minutes: int = 0,
+        race: int = 0,
     ) -> list[str]:
         """Run one worker to completion, or until ``crash_at``, where it is killed with SIGKILL.
         Returns its stdout lines."""
@@ -84,12 +87,15 @@ class Worker:
             args += ["--crash-at", crash_at]
         if vendor_cannot_look:
             args.append("--vendor-cannot-look")
+        args += ["--worker-id", worker_id, "--clock-offset-minutes", str(clock_offset_minutes)]
+        if race:
+            args += ["--race", str(race)]
         env = dict(os.environ)
         env["PYTHONPATH"] = os.pathsep.join(
             p for p in (str(REPO / "tests"), env.get("PYTHONPATH")) if p
         )
         env["PYDANTIC_AI_NO_BANNER"] = "1"
-        log = self.logs / f"worker-{self.runs:02d}-{kind}.stderr"
+        log = self.logs / f"worker-{self.runs:02d}-{kind}-{worker_id}.stderr"
         with log.open("wb") as stderr:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "support.kill_worker", *args, kind, event_id,
@@ -384,7 +390,82 @@ async def test_kill_after_send_with_vendor_search_down_stays_unknown(
     assert await m.sent() == [entry.action_id]
 
     lines = await m.worker.run("reconcile", entry.action_id)
-    assert f"{RECONCILED} SUCCEEDED" in lines
+    assert f"{RECONCILED} SUCCEEDED local" in lines
     assert (await m.send_entry()).state == "SUCCEEDED"
     assert await m.sent() == [entry.action_id]  # confirmed, not resent
     assert (await verify_chain(admin)).ok
+
+
+# --- Several workers (DBOS GO condition 4) ----------------------------------------------------
+
+
+@pytest.mark.parametrize("style", STYLES)
+async def test_two_workers_race_on_an_orphaned_claim(
+    make: Any, admin: AsyncConn, schema: str, dbos_schema: str, style: Style
+) -> None:
+    """Worker A is killed between the send and the ledger commit, leaving the send CLAIMED under
+    its lease. Workers B and C, each its own process, try to reconcile it:
+
+    * while A's lease is live, both back off and leave it alone (A may still be sending);
+    * once it has expired, they race on the same fencing token: exactly one takes it over and
+      confirms the send with the vendor; the other backs off.
+
+    A then restarts. DBOS recovers its segment, which finds the outcome recorded and completes.
+    """
+    m = make(style)
+    start = await m.start_event()
+    await m.worker.run("start", start, worker_id="worker-a")
+    approval = await m.approve()
+    await m.worker.run("resume", approval, crash_at="after_send", worker_id="worker-a")
+    orphan = await m.send_entry()
+    assert (orphan.state, orphan.claimed_by) == ("CLAIMED", "worker-a")
+    assert await m.sent() == [orphan.action_id]  # the send happened; the ledger never heard
+
+    # A's lease is live: B and C back off.
+    early = await asyncio.gather(
+        *(
+            m.worker.run("reconcile", orphan.action_id, worker_id=w)
+            for w in ("worker-b", "worker-c")
+        )
+    )
+    for lines in early:
+        assert f"{RECONCILED} CLAIMED worker-a" in lines
+        assert not any(line.startswith(TAKE_OVER) for line in lines)  # never tried
+    assert await m.send_entry() == orphan
+
+    # Six minutes on, the lease has expired. Both read the orphan, then race to take it over.
+    await admin.execute(
+        sql.SQL("CREATE TABLE {} (worker text)").format(sql.Identifier(schema, "race_barrier"))
+    )
+    raced = await asyncio.gather(
+        *(
+            m.worker.run("reconcile", orphan.action_id, worker_id=w, clock_offset_minutes=6, race=2)
+            for w in ("worker-b", "worker-c")
+        )
+    )
+    verdicts = [next(line for line in lines if line.startswith(TAKE_OVER)) for lines in raced]
+    assert sorted(verdicts) == [f"{TAKE_OVER} lost", f"{TAKE_OVER} won"]
+    winner = ("worker-b", "worker-c")[verdicts.index(f"{TAKE_OVER} won")]
+    entry = await m.send_entry()
+    assert (entry.state, entry.claimed_by) == ("SUCCEEDED", winner)
+    assert entry.token != orphan.token  # A is fenced out
+    assert await m.sent() == [entry.action_id]  # confirmed, not resent
+
+    # A restarts: DBOS recovers its segment, which finds the outcome and completes the matter.
+    lines = await m.worker.run("resume", approval, worker_id="worker-a")
+    assert any(line.startswith(DONE) for line in lines)
+    assert await m.status() == "completed"
+    assert await workflow_statuses(admin, dbos_schema, start, approval) == ["SUCCESS"] * 2
+    assert await m.sent() == [entry.action_id]
+
+    assert (await verify_chain(admin)).ok
+    trail = await read_entries(admin, action_id=entry.action_id)
+    assert [e.entry.kind for e in trail] == [
+        "decision",
+        "approval",
+        "decision",
+        "dispatch",
+        "outcome",
+    ]
+    outcome = trail[-1].entry.payload
+    assert outcome["state"] == "SUCCEEDED" and outcome["reconciled"] is True  # one reconciler
