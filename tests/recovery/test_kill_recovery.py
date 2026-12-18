@@ -36,7 +36,16 @@ from support.durable import (
     Style,
     first_contact_world,
 )
-from support.kill_worker import CRASH, DONE, RECONCILED, TAKE_OVER
+from support.kill_worker import (
+    CRASH,
+    DONE,
+    DRAINED,
+    ELSEWHERE,
+    ELSEWHERE_EXIT,
+    RECONCILED,
+    STRANDED,
+    TAKE_OVER,
+)
 from support.vendor import create_sent_mail_table
 
 from sme_agent_framework.audit.postgres import PostgresAuditSink, read_entries, verify_chain
@@ -78,6 +87,8 @@ class Worker:
         worker_id: str = "local",
         clock_offset_minutes: int = 0,
         race: int = 0,
+        app_version: str = "test-v1",
+        expect_exit: int = 0,
     ) -> list[str]:
         """Run one worker to completion, or until ``crash_at``, where it is killed with SIGKILL.
         Returns its stdout lines."""
@@ -88,6 +99,7 @@ class Worker:
         if vendor_cannot_look:
             args.append("--vendor-cannot-look")
         args += ["--worker-id", worker_id, "--clock-offset-minutes", str(clock_offset_minutes)]
+        args += ["--app-version", app_version]
         if race:
             args += ["--race", str(race)]
         env = dict(os.environ)
@@ -95,7 +107,7 @@ class Worker:
             p for p in (str(REPO / "tests"), env.get("PYTHONPATH")) if p
         )
         env["PYDANTIC_AI_NO_BANNER"] = "1"
-        log = self.logs / f"worker-{self.runs:02d}-{kind}-{worker_id}.stderr"
+        log = self.logs / f"worker-{self.runs:02d}-{kind}-{worker_id}-{app_version}.stderr"
         with log.open("wb") as stderr:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "support.kill_worker", *args, kind, event_id,
@@ -123,7 +135,7 @@ class Worker:
             assert proc.returncode == -signal.SIGKILL, self._report(lines, log)
             self.kills += 1
         else:
-            assert proc.returncode == 0, f"worker failed\n{self._report(lines, log)}"
+            assert proc.returncode == expect_exit, f"worker failed\n{self._report(lines, log)}"
         return lines
 
     @staticmethod
@@ -234,6 +246,19 @@ async def workflow_statuses(admin: AsyncConn, dbos_schema: str, *ids: str) -> li
         (list(ids),),
     )
     return [row[0] for row in await cur.fetchall()]
+
+
+async def workflow_versions(admin: AsyncConn, dbos_schema: str, *ids: str) -> list[tuple[str, str]]:
+    """(status, application version) of each workflow, in the order given."""
+    cur = await admin.execute(
+        sql.SQL(
+            "SELECT workflow_uuid, status, application_version FROM {}.workflow_status"
+            " WHERE workflow_uuid = ANY(%s)"
+        ).format(sql.Identifier(dbos_schema)),
+        (list(ids),),
+    )
+    found = {row[0]: (row[1], row[2]) for row in await cur.fetchall()}
+    return [found[i] for i in ids]
 
 
 async def run_matter(
@@ -469,3 +494,91 @@ async def test_two_workers_race_on_an_orphaned_claim(
     ]
     outcome = trail[-1].entry.payload
     assert outcome["state"] == "SUCCEEDED" and outcome["reconciled"] is True  # one reconciler
+
+
+# --- Deploys (DBOS GO condition 5) ------------------------------------------------------------
+
+V1, V2 = "test-v1", "test-v2"
+NO_CRASH_TRAIL = ["decision", "approval", "decision", "dispatch", "outcome"]
+
+
+@pytest.mark.parametrize("style", STYLES)
+async def test_an_approval_wait_spans_a_deploy(
+    make: Any, admin: AsyncConn, dbos_schema: str, style: Style
+) -> None:
+    """Start on v1 and stop for the owner's approval; deploy v2; approve. A segment ends on ask,
+    so the wait holds no workflow open: the drain finds nothing, and v2 runs the approval's
+    segment from the checkpoint v1 wrote."""
+    m = make(style)
+    start = await m.start_event()
+    await m.worker.run("start", start, app_version=V1)
+    assert await m.status() == "awaiting_approval"
+
+    # The drain before the deploy: nothing PENDING, nothing stranded.
+    lines = await m.worker.run("drain", "-", app_version=V1)
+    assert f"{DRAINED} -" in lines and f"{STRANDED} -" in lines
+
+    approval = await m.approve()
+    lines = await m.worker.run("resume", approval, app_version=V2)  # the new release
+    assert any(line.startswith(DONE) for line in lines)
+    assert await m.status() == "completed"
+    assert await workflow_versions(admin, dbos_schema, start, approval) == [
+        ("SUCCESS", V1),
+        ("SUCCESS", V2),
+    ]
+    entry = await m.send_entry()
+    assert entry.state == "SUCCEEDED" and await m.sent() == [entry.action_id]
+    assert (await verify_chain(admin)).ok
+    trail = await read_entries(admin, action_id=entry.action_id)
+    assert [e.entry.kind for e in trail] == NO_CRASH_TRAIL
+
+
+@pytest.mark.parametrize("style", STYLES)
+async def test_a_segment_stranded_by_a_crash_is_drained_by_its_own_version(
+    make: Any, admin: AsyncConn, dbos_schema: str, style: Style
+) -> None:
+    """A v1 worker is killed mid-segment, after the send, and v2 is deployed before it restarts.
+    DBOS recovers a workflow only in a worker of its own version, so:
+
+    * v2, given the approval event again, refuses it at once (no wait, nothing resent);
+    * v2's drain reports it stranded under v1;
+    * a v1 worker's drain recovers it: the send is confirmed with the vendor, the matter
+      completes;
+    * v2, given the event once more, finds the finished segment and does nothing.
+    """
+    m = make(style)
+    start = await m.start_event()
+    await m.worker.run("start", start, app_version=V1)
+    approval = await m.approve()
+    await m.worker.run("resume", approval, crash_at="after_send", app_version=V1)
+    assert await workflow_versions(admin, dbos_schema, approval) == [("PENDING", V1)]
+    orphan = await m.send_entry()
+    assert orphan.state == "CLAIMED" and await m.sent() == [orphan.action_id]
+
+    # Deployed v2 too early: the stranded segment is refused, not waited on or re-run.
+    lines = await m.worker.run("resume", approval, app_version=V2, expect_exit=ELSEWHERE_EXIT)
+    assert f"{ELSEWHERE} {V1}" in lines
+    lines = await m.worker.run("drain", "-", app_version=V2)
+    assert f"{DRAINED} -" in lines and f"{STRANDED} {approval}@{V1}" in lines
+    assert await m.send_entry() == orphan and await m.sent() == [orphan.action_id]
+
+    # The drain: a v1 worker recovers its own segment and finishes it.
+    lines = await m.worker.run("drain", "-", app_version=V1)
+    assert f"{DRAINED} -" in lines and f"{STRANDED} -" in lines
+    assert await workflow_versions(admin, dbos_schema, start, approval) == [
+        ("SUCCESS", V1),
+        ("SUCCESS", V1),
+    ]
+    assert await m.status() == "completed"
+    entry = await m.send_entry()
+    assert entry.state == "SUCCEEDED" and await m.sent() == [entry.action_id]
+
+    # The event redelivered to v2: the finished segment is returned, nothing runs.
+    lines = await m.worker.run("resume", approval, app_version=V2)
+    assert any(line.startswith(DONE) for line in lines)
+    assert await m.sent() == [entry.action_id]
+
+    assert (await verify_chain(admin)).ok
+    trail = await read_entries(admin, action_id=entry.action_id)
+    assert [e.entry.kind for e in trail] == NO_CRASH_TRAIL
+    assert trail[-1].entry.payload["reconciled"] is True

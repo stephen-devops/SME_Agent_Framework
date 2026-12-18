@@ -431,7 +431,7 @@ Impl. Ch. 13.1, 14.
       restarts, when the segment is re-run, or when `reconcile` is called. A periodic sweep of
       CLAIMED entries with expired leases (and of UNKNOWN ones) belongs with the operations work
       (P2-8).
-- [ ] **C5 Deploys while workflows are in flight.**
+- [x] **C5 Deploys while workflows are in flight.**
   - Always set `application_version` explicitly from configuration or the release tag.
   - Write a **drain procedure**: stop intake, wait for PENDING workflows to finish or reach a
     safe point, deploy, resume.
@@ -439,6 +439,43 @@ Impl. Ch. 13.1, 14.
     workflow is handled.
   - Automatic version upgrade appears to need the DBOS enterprise licence (T10 §4.2), so don't
     rely on it.
+  - **Result.** Runbook: `deployment/runbook/drain.md`.
+    - **Version.** `dbos_config` now requires `application_version`. Workers take it from
+      `SME_APPLICATION_VERSION` (the release tag) and refuse to start without it. Before this,
+      DBOS hashed the workflow code, so any change would have silently stranded crashed
+      segments.
+    - **What DBOS 3.7 does** (read from its source):
+      - on launch it recovers PENDING workflows of its own version and `executor_id`;
+      - recovery re-enqueues them (ENQUEUED), and only a worker of the same version dequeues
+        them;
+      - `fork_workflow` would move a workflow to a new version, but under a new ID, which breaks
+        "workflow ID = event ID". So it is not used.
+    - **Approval waits.** These cross a deploy safely by design: a segment ends on ask, so no
+      workflow is open while the owner decides. The new version reads the old one's checkpoint.
+      The runbook sets the compatibility rules: add fields with defaults, never rename;
+      migrations first and compatible with the old version.
+    - **New in `worker.py`:**
+      - `run_segment` refuses a segment unfinished under another version (or PENDING on another
+        worker) with `SegmentElsewhere`, instead of waiting for ever;
+      - `drain(timeout)` waits until this worker has no unfinished segments, PENDING or ENQUEUED;
+      - `stranded()` lists unfinished segments of other versions.
+  - Tests (real worker processes, both styles):
+    - `test_an_approval_wait_spans_a_deploy`: v1 starts the matter and stops for approval; the
+      v1 drain finds nothing; after the approval, v2 completes the matter with one send. The
+      workflows are recorded as v1 and v2, and the trail matches a run without a deploy;
+    - `test_a_segment_stranded_by_a_crash_is_drained_by_its_own_version`: a v1 worker is killed
+      after the send. v2 refuses the event at once and resends nothing, and its drain reports
+      the segment stranded. A v1 drain recovers it: the send is confirmed, not repeated, and
+      the matter completes. A redelivery to v2 then runs nothing;
+    - unit tests for the version setting.
+  - **Check that the tests can fail.**
+    - The first drain counted only PENDING segments. The test caught it: the recovered segment
+      was still ENQUEUED when the drain returned.
+    - Without the `SegmentElsewhere` check, the v2 worker waits for ever (the test's 120 s
+      timeout).
+  - **Still to do with intake (P2-3):** a worker process entry point with a `drain` command,
+    and "stop intake" as a real switch. Until then, the runbook gives the SQL check and the
+    library calls.
 - Keep these rules from T10 §4.2:
   - always set an explicit Postgres URL and `dbos_system_schema`;
   - everything a step returns must pickle;
@@ -462,7 +499,8 @@ in `deployment/runbook/`.
 - [x] A crash inside the gate step does not ask the owner a second time.
 - [x] A crash after an event is taken, or after a checkpoint is saved, recovers to completion.
 - [x] Two workers never dispatch the same action. The loser of the lease race backs off.
-- [ ] The drain procedure has been run once, with the result recorded.
+- [x] The drain procedure has been run once, with the result recorded
+      (`deployment/runbook/drain.md`, "Tested").
 
 **Depends on:** P2-1. **Unblocks:** P2-3 (the queue authority decision), the exit test.
 

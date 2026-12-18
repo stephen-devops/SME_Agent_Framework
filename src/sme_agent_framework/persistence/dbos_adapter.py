@@ -22,7 +22,8 @@ framework's checkpoint keeps the matter's state between segments. Neither replac
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import os
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal, Protocol
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID, WorkflowHandleAsync
@@ -57,26 +58,46 @@ def durability() -> DBOSDurability[Any]:
     return DBOSDurability(parallel_execution_mode="sequential")
 
 
+# The release this worker runs, e.g. the release tag. DBOS records it on every workflow and, on
+# launch, recovers only PENDING workflows of its own version (DBOS GO condition 5).
+APPLICATION_VERSION_ENV = "SME_APPLICATION_VERSION"
+
+
+def application_version(environ: Mapping[str, str] | None = None) -> str:
+    """The application version from ``SME_APPLICATION_VERSION``. Required: left to itself, DBOS
+    derives a version from a hash of the workflow code, so any code change would strand the
+    workflows a crashed worker left PENDING, with nothing to say so."""
+    value = (os.environ if environ is None else environ).get(APPLICATION_VERSION_ENV, "").strip()
+    if not value:
+        raise ValueError(
+            f"{APPLICATION_VERSION_ENV} is not set: set it to the release tag (DBOS GO condition 5)"
+        )
+    return value
+
+
 def dbos_config(
     *,
     database_url: str,
+    application_version: str,
     schema: str = "dbos",
     name: str = "sme-agent-framework",
     executor_id: str = "local",
-    application_version: str | None = None,
 ) -> DBOSConfig:
-    """DBOS on the framework's Postgres server, with its tables in their own schema."""
-    config: DBOSConfig = {
+    """DBOS on the framework's Postgres server, with its tables in their own schema.
+
+    ``application_version`` is always explicit (see ``application_version()``); ``executor_id`` is
+    the worker's ID, the same as its executor's lease holder (GO condition 4)."""
+    if not application_version.strip():
+        raise ValueError("the application version must not be empty")
+    return {
         "name": name,
         "system_database_url": database_url,
         "dbos_system_schema": schema,
         "executor_id": executor_id,
+        "application_version": application_version,
         "log_level": "WARNING",
         "notification_listener_polling_interval_sec": 0.1,
     }
-    if application_version is not None:
-        config["application_version"] = application_version
-    return config
 
 
 class SegmentRunner(Protocol):

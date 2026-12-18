@@ -327,6 +327,7 @@ class DurableStack:
     # restarted worker recovers its own segments and reconciles its own claims at once.
     worker_id: str = "local"
     clock_offset: timedelta = timedelta(0)  # this worker's clock, relative to the matter's
+    application_version: str = "test-v1"  # the release this worker runs (GO condition 5)
     boots: int = 0
 
     def __post_init__(self) -> None:
@@ -433,6 +434,7 @@ class DurableStack:
                 database_url=self.database_url,
                 schema=self.dbos_schema,
                 executor_id=self.worker_id,
+                application_version=self.application_version,
             )
         )
         DBOS.launch()

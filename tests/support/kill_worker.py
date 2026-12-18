@@ -16,6 +16,12 @@ waits for it instead of starting another. On success the worker prints ``SME-SEG
 ``SME-RECONCILED <state> <holder>`` (the vendor's search may have been down when the segment
 recovered).
 
+Deploys (DBOS GO condition 5): ``--app-version`` is the release the worker runs (default
+``test-v1``). A segment left PENDING under another version is refused, not waited on: the worker
+prints ``SME-SEGMENT-ELSEWHERE <version>`` and exits with status 3. ``drain -`` launches DBOS, which
+recovers this version's PENDING segments, waits for them to finish and prints ``SME-DRAINED
+<still pending>`` and ``SME-STRANDED <segments of other versions>``.
+
 Several workers (DBOS GO condition 4): ``--worker-id`` names the worker (its lease holder and DBOS
 ``executor_id``; default ``local``), ``--clock-offset-minutes`` moves its clock on (to let a lease
 expire), and ``--race N`` holds its ``take_over`` until N workers have reached theirs (a barrier
@@ -41,7 +47,7 @@ from sme_agent_framework.audit.postgres import PostgresAuditSink
 from sme_agent_framework.connectors.catalogue import phase1_registry
 from sme_agent_framework.env import load_local_env
 from sme_agent_framework.execution.idempotency import LedgerConflict
-from sme_agent_framework.worker import run_segment
+from sme_agent_framework.worker import SegmentElsewhere, drain, run_segment, stranded
 from support.durable import (
     AUDIT_WRITER,
     CrashPlan,
@@ -57,6 +63,11 @@ CRASH = "SME-CRASH-POINT"
 DONE = "SME-SEGMENT-DONE"
 RECONCILED = "SME-RECONCILED"
 TAKE_OVER = "SME-TAKE-OVER"
+ELSEWHERE = "SME-SEGMENT-ELSEWHERE"
+ELSEWHERE_EXIT = 3
+DRAINED = "SME-DRAINED"
+STRANDED = "SME-STRANDED"
+DRAIN_TIMEOUT = 60.0  # seconds
 RACE_TIMEOUT = 30.0  # seconds to wait for the other racers
 
 
@@ -114,9 +125,10 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--crash-at", choices=get_args(CrashPoint))
     parser.add_argument("--vendor-cannot-look", action="store_true")
     parser.add_argument("--worker-id", default="local")
+    parser.add_argument("--app-version", default="test-v1")
     parser.add_argument("--clock-offset-minutes", type=int, default=0)
     parser.add_argument("--race", type=int, default=0, help="racers to wait for at take_over")
-    parser.add_argument("kind", choices=["start", "resume", "reconcile"])
+    parser.add_argument("kind", choices=["start", "resume", "reconcile", "drain"])
     parser.add_argument("event_id", help="the event to run, or the action to reconcile")
     return parser.parse_args(argv)
 
@@ -136,6 +148,7 @@ async def main(args: argparse.Namespace) -> None:
         stores="postgres",
         durable_vendor=True,
         worker_id=args.worker_id,
+        application_version=args.app_version,
         clock_offset=timedelta(minutes=args.clock_offset_minutes),
     )
     if args.race:
@@ -146,17 +159,30 @@ async def main(args: argparse.Namespace) -> None:
         plan.arm()
     print(f"{READY} pid={os.getpid()}", flush=True)
     process = stack.boot(model(args.style), plan)  # DBOS.launch(): recovers PENDING segments
+    exit_code = 0
     try:
-        if args.kind == "reconcile":
+        if args.kind == "drain":
+            still = await drain(timeout=DRAIN_TIMEOUT)
+            print(f"{DRAINED} {','.join(still) or '-'}", flush=True)
+            others = [f"{w.workflow_id}@{w.app_version}" for w in await stranded()]
+            print(f"{STRANDED} {','.join(others) or '-'}", flush=True)
+        elif args.kind == "reconcile":
             entry = await process.executor.reconcile(args.event_id)
             print(f"{RECONCILED} {entry.state} {entry.claimed_by}", flush=True)
         else:
-            run_id = await run_segment(process.segments, args.kind, args.event_id)
-            print(f"{DONE} {run_id}", flush=True)
+            try:
+                run_id = await run_segment(process.segments, args.kind, args.event_id)
+            except SegmentElsewhere as exc:
+                print(f"{ELSEWHERE} {exc.app_version}", flush=True)
+                exit_code = ELSEWHERE_EXIT
+            else:
+                print(f"{DONE} {run_id}", flush=True)
     finally:
         stack.shutdown()
         await stack.close()
         await audit.close()
+    if exit_code:
+        raise SystemExit(exit_code)
 
 
 if __name__ == "__main__":

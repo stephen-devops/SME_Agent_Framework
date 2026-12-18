@@ -192,6 +192,10 @@ password of an existing server, change it on the server, then update `.env` to m
 tests where the server is. They load the repository's `.env` themselves (with `python-dotenv`);
 importing the framework as a library never reads it.
 
+A worker also needs `SME_APPLICATION_VERSION`, normally the release tag. DBOS records it on every
+segment and recovers a crashed segment only under the same version. Deploying while matters are
+in flight is covered in `deployment/runbook/drain.md`.
+
 Check that the server accepts the credentials, and refuses a wrong password:
 
 ```bash
